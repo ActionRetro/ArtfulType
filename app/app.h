@@ -17,19 +17,83 @@
 #include <Multiverse.h>
 #include <string.h>
 
-#define MARGIN_H     64
-#define MARGIN_TOP   32
-#define MARGIN_BOTTOM 24
+#include "document.h"
+
+/*
+    Text-to-window-edge margins. These were sized (64/32/24) for the
+    original full-screen "distraction free" window, where a wide margin
+    was the point -- much too large for a standard-sized window, where
+    it just eats most of the content area and (per the scrollbar layout
+    in document.c's CreateNewDocument) pushed the scrollbar in from the
+    window edge instead of flush against it. Cut to a few pt on every
+    side.
+
+    Still a compile-time constant, not a real preference -- genuinely
+    should become one (a per-user saved setting, the same way Markdown
+    zoom already is via kZoomPrefType/kMarkdownZoomPrefID in zoom.c;
+    Writer zoom moved to gPrefs.writerZoomIndex, preferences.c, per
+    PREFERENCES_DESIGN.md section 8.3), just not part of this pass.
+    Flagging rather than building preference storage unasked.
+*/
+#define MARGIN_H     8
+#define MARGIN_TOP   8
+#define MARGIN_BOTTOM 8
 #define MENU_BAR_HEIGHT 20
 #define FONT_SIZE 18
 #define SCROLLBAR_WIDTH 16
 
+/*
+    Apple menu (Milestone 8). 1 is the conventional Apple-menu ID;
+    nothing else currently uses it. Reuses mHelp's iAbout (also 1) for
+    its own About item rather than defining a second constant with the
+    same value -- item constants are only ever switched on within
+    their own menuID's branch in DoMenuCommand, so this doesn't
+    collide with anything.
+*/
+#define mApple   1
+
 #define mFile    128
 #define iNew     1
 #define iOpen    2
-#define iSave    3
-#define iSaveAs  4
-#define iQuit    6
+#define iClose   3
+#define iSave    4
+#define iSaveAs  5
+#define iPageSetup 7
+#define iPrint     8
+#define iQuit      10
+
+/*
+    Default document window sizing (Milestone 3). Deliberately NOT a
+    fixed kDefaultWindowWidth/Height as literally described in
+    MULTI_WINDOW_DESIGN.md §4.1 -- this project's primary target is a
+    512x342 compact Mac screen (see the design doc's own memory-budget
+    discussion of Mac Plus-class hardware), and a fixed ~480x340
+    "default" would leave almost no margin there, defeating the whole
+    "standard window, not full-screen" point of this milestone and
+    leaving no room to stagger a second window without it running off
+    screen. CreateNewDocument (document.c) computes the actual size
+    from qd.screenBits.bounds at runtime instead, inset by
+    kDefaultWindowMargin on each side -- sensible on the real target
+    hardware, and scales up reasonably on anything larger.
+*/
+#define kDefaultWindowMargin  40
+#define kWindowStagger        20
+
+/*
+    Grow (resize) limits for document-view windows -- see main.c's
+    inGrow handling and document.c's ResizeDocument. Small enough to
+    stay usable on the 512x342 target screen this project targets
+    (margins + scrollbar + a handful of visible lines), not tied to
+    any particular content. The upper bound is the screen itself
+    (computed at grow time from qd.screenBits.bounds, same as
+    CreateNewDocument's own default-size computation), not a fixed
+    constant here.
+*/
+#define kMinWindowWidth   200
+#define kMinWindowHeight  120
+
+#define zoomDocProc 8
+#define zoomNoGrow  12
 
 #define mEdit    131
 #define iUndo    1
@@ -38,17 +102,30 @@
 #define iCopy    5
 #define iPaste   6
 #define iSelectAll 8
+#define iPreferences 10
 
-#define mStyle   129
-#define iBold    1
-#define iItalic  2
-#define iCode    3
-#define iStrike  4
-#define iH1      6
-#define iH2      7
-#define iH3      8
-#define iLink    10
-#define iNone    12
+#define mStyle       129
+#define iTextFormat  1
+#define iHeading     2
+#define iBlockquote  3
+#define iCodeBlock   4
+#define iLink        6
+#define iNone        8
+
+#define mTextFormat  150
+#define iBold        1
+#define iItalic      2
+#define iCode        3
+#define iStrike      4
+#define iUnderline   5
+
+#define mHeading     151
+#define iH1          1
+#define iH2          2
+#define iH3          3
+#define iH4          4
+#define iH5          5
+#define iH6          6
 
 #define kSaveChangesAlert 130
 #define kSaveBtn          1
@@ -72,86 +149,66 @@
 #define mView        130
 #define iMarkdownView 1
 #define iWriterView  2
-#define iZoomIn      4
-#define iZoomOut     5
-#define iZoomDefault 6
+#define iDistractionFree 4
+#define iZoomIn      6
+#define iZoomOut     7
+#define iZoomDefault 8
 
 #define mHelp    132
 #define iAbout   1
+
+/*
+    Window menu (Milestone 4, MULTI_WINDOW_DESIGN.md §5.3) has no fixed
+    item constants -- its items are one per open document, built and
+    torn down at runtime by RebuildWindowMenu (main.c) since the count
+    changes as documents open and close. 133 doesn't collide with any
+    other MENU-type resource ID above (kAboutDialog is also 133, but a
+    DLOG, a different resource type -- Mac resource IDs are namespaced
+    per type, not global).
+*/
+#define mWindow  133
 
 #define MAX_STYLE_OPS 512
 
 #define kNumZoomLevels 5
 #define kZoomBaselineIndex 2
 
-#define kZoomPrefType 'ZLvl'
-#define kZoomPrefID   128
+#define kZoomPrefType       'ZLvl'
+#define kMarkdownZoomPrefID 129
 
 /*
-    Undo/redo snapshots store the *canonical markdown text* regardless
-    of which mode is active, not gActiveTE's raw buffer -- gHiddenTE's
-    styling (bold/heading/link runs) has no simple "get it all, restore
-    it all" API in classic styled TextEdit, but canonical markdown text
-    already round-trips styling correctly through the existing
-    BuildHiddenView/SyncHiddenToCanonical machinery. So: push a
-    snapshot by syncing to canonical first (if in Writer mode) and
-    copying gTE's text; restore one by replacing gTE's text and, if in
-    Writer mode, rebuilding gHiddenTE from it. Both syncing and
-    rebuilding are full-document operations, but they only happen at
-    undo/redo-relevant moments (pushes are coalesced per typing run,
-    not per keystroke), never per character.
-
-    Undo history is intentionally cleared on every view-mode switch
-    and on new/open -- simpler and more predictable than trying to
-    make snapshots meaningful across two independently-edited buffers.
+    Global state -- actual storage lives in main.c. Per-document state
+    (everything that used to live here as gWindow/gTE/gHiddenTE/
+    gActiveTE/gScrollBar/gDirty/etc.) moved into DocumentRecord -- see
+    document.h -- and is reached via FrontDocument()/DocumentForWindow(),
+    not as bare globals, as of this milestone. What's left here is
+    genuinely app-wide: gDone (should the app quit), the shared menu
+    handles (menus are app-wide UI, not per-document), and the zoom
+    indices (zoom stays a pair of single app-wide preferences by
+    design, not per-document settings -- see MULTI_WINDOW_DESIGN.md
+    §10's zoom.c note -- but Writer and Markdown zoom are independent
+    of each other as of the printing-support pass: styled prose and
+    raw monospace source are different use cases with no reason to
+    share one size).
 */
-#define MAX_UNDO_LEVELS 15
-
-typedef struct {
-    Handle textH;
-    long length;
-    short selStart, selEnd;
-} UndoSnapshot;
-
-/*
-    Link URLs in Writer mode live here, keyed by a small ID (1-based;
-    0 means "no link"). The ID rides along in each run's otherwise-unused
-    tsColor.red -- TextEdit already tracks style-run boundaries through
-    every insert/delete, so the ID (and therefore the URL) follows the
-    linked text automatically with no manual range bookkeeping. Reset
-    (gLinkCount = 0) at the start of every BuildHiddenView, since that's
-    a full reparse of gTE and re-derives whichever links currently exist.
-*/
-#define MAX_LINKS 64
-
-/* Global state -- actual storage lives in main.c */
-extern WindowPtr gWindow;
-extern TEHandle gTE;
-extern TEHandle gHiddenTE;
-extern TEHandle gActiveTE;
-extern ControlHandle gScrollBar;
-extern Boolean gScrollBarVisible;
 extern Boolean gDone;
-extern Boolean gHaveFile;
-extern Boolean gDirty;
-extern Str255 gFileName;
-extern short gVRefNum;
+extern MenuHandle gAppleMenu;
+extern MenuHandle gFileMenu;
 extern MenuHandle gViewMenu;
 extern MenuHandle gEditMenu;
-extern Boolean gHideMarkdown;
-extern short gZoomIndex;
-
-extern UndoSnapshot gUndoStack[MAX_UNDO_LEVELS];
-extern short gUndoCount;
-extern UndoSnapshot gRedoStack[MAX_UNDO_LEVELS];
-extern short gRedoCount;
-extern Boolean gTypingRunActive;
-
-extern Str255 gLinkURLs[MAX_LINKS + 1];
-extern short gLinkCount;
+extern MenuHandle gStyleMenu;
+extern MenuHandle gTextFormatMenu;
+extern MenuHandle gHeadingMenu;
+extern MenuHandle gWindowMenu;
+extern short gWriterZoomIndex;
+extern short gMarkdownZoomIndex;
 
 /* main.c */
 void UpdateMenuBarLook(void);
+void UpdateFileMenuState(void);
+void RebuildWindowMenu(void);
+void SyncMenusToFrontDocument(void);
+void SetDistractionFree(DocumentPtr doc, Boolean toDistractionFree);
 
 /* scrolling.c */
 void UpdateScrollbarRange(void);
@@ -159,9 +216,11 @@ void AdjustScrollbar(void);
 void ScrollCaretIntoView(void);
 void DoScrollClick(Point pt);
 void InvalidateHeightCache(void);
+short LineContaining(TEHandle te, short pos);
 
 /* markdown.c */
 void ClearStyles(void);
+void ApplyMarkdownSyntaxColors(void);
 void SuppressDrawing(TEHandle te, Rect *saved);
 void RestoreDrawing(TEHandle te, Rect *saved);
 void BuildHiddenView(void);
@@ -170,12 +229,18 @@ Handle EncodeSelectionAsMarkdown(short start, short end, TEHandle te);
 void InsertMarkdownAsStyled(Handle srcH, long srcLen, TEHandle te);
 void WrapSelection(char *prefix, char *suffix);
 void ApplyHeading(short level);
+void ApplyBlockquote(void);
+void ApplyCodeBlock(void);
 void DoLink(void);
 void ToggleFace(Style face);
+void ToggleUnderlineHidden(void);
 void DoLinkHidden(void);
 void ToggleCode(void);
 void ToggleHeadingHidden(short level);
+void ToggleBlockquoteHidden(void);
+void ToggleCodeBlockHidden(void);
 void DetectInlineMarkdown(char justTyped);
+void MaybeRecolorMarkdown(char justTyped);
 void ClearSelectionStyleHidden(void);
 void ClearMarkdownInSelection(void);
 short AddLinkURL(const unsigned char *url);
@@ -192,10 +257,12 @@ void DoPaste(void);
 void DoSelectAll(void);
 
 /* zoom.c */
-short CurrentFontSize(void);
+short CurrentWriterFontSize(void);
+short CurrentMarkdownFontSize(void);
 void LoadZoomPref(void);
 void DoZoom(short direction);
 void DoZoomReset(void);
+void ApplyWriterZoomIndex(short newIndex);
 
 /* file.c */
 void SetViewMode(Boolean hideMarkdown);
