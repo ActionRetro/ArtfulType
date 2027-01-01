@@ -1,5 +1,39 @@
 #include "Finder.r"
 #include "Dialogs.r"
+#include "Processes.r"
+
+/*
+    Replaces the SIZE resource Retro68 adds by default, which says the
+    app knows nothing of MultiFinder or of Apple events. System 6 skips
+    the flags it doesn't know (isHighLevelEventAware and later ones).
+
+    Memory, measured on System 7.1: the heap grows to about 660K with
+    a 30K document (TextEdit's limit is 32K) and a full undo stack --
+    each of the 15 undo levels is a copy of the whole text -- and stack
+    and globals take another 40K. Nothing checks for a full heap, so
+    the preferred size covers that worst case with some room to spare.
+    The minimum is enough for a document of about 18K.
+*/
+resource 'SIZE' (-1) {
+    reserved,
+    acceptSuspendResumeEvents,
+    reserved,
+    canBackground,
+    doesActivateOnFGSwitch,
+    backgroundAndForeground,
+    dontGetFrontClicks,
+    ignoreChildDiedEvents,
+    is32BitCompatible,
+    isHighLevelEventAware,
+    onlyLocalHLEvents,
+    notStationeryAware,
+    dontUseTextEditServices,
+    reserved,
+    reserved,
+    reserved,
+    832 * 1024,
+    512 * 1024
+};
 
 resource 'DITL' (130) {
     {
@@ -81,6 +115,20 @@ resource 'DLOG' (133) {
     133,
     "",
     noAutoCenter
+};
+
+/*
+    What the Finder shows in Get Info. Keep in step with kVersionString
+    in splash.c.
+*/
+resource 'vers' (1) {
+    0x00,
+    0x13,
+    alpha,
+    0x00,
+    verUS,
+    "0.1.3a",
+    "v0.1.3-alpha"
 };
 
 resource 'ICN#' (128) {

@@ -23,6 +23,8 @@ MenuHandle gViewMenu;
 MenuHandle gEditMenu;
 Boolean gHideMarkdown = true;
 short gZoomIndex = kZoomBaselineIndex;
+Boolean gHasAppleEvents = false;
+static Boolean gInBackground = false;
 
 UndoSnapshot gUndoStack[MAX_UNDO_LEVELS];
 short gUndoCount = 0;
@@ -153,6 +155,28 @@ static void DoUpdate(WindowPtr w)
     TEUpdate(&w->portRect, gActiveTE);
     DrawControls(w);
     EndUpdate(w);
+}
+
+/*
+    The SIZE resource says doesActivateOnFGSwitch, so switching to another
+    app and back (MultiFinder, System 7) sends a suspend/resume osEvt and
+    no activateEvt for the window -- do here what the activateEvt case in
+    EventLoop does. Coming back also needs the Writer-mode menu bar look
+    reasserted: the system has redrawn the bar the standard way by then.
+    Also called by the Apple event handlers once they have brought the
+    app to the front, so it must not mind being told what it knows.
+*/
+void DoSuspendResume(Boolean resume)
+{
+    if (resume == !gInBackground)
+        return;
+
+    gInBackground = !resume;
+    if (resume) {
+        TEActivate(gActiveTE);
+        UpdateMenuBarLook();
+    } else
+        TEDeactivate(gActiveTE);
 }
 
 static void DoMenuCommand(long menuResult)
@@ -315,6 +339,16 @@ static void EventLoop(void)
                     else
                         TEDeactivate(gActiveTE);
                     break;
+
+                case osEvt:
+                    if (((event.message >> 24) & 0xFF) == kSuspendResumeMessage)
+                        DoSuspendResume((event.message & kResumeMask) != 0);
+                    break;
+
+                case kHighLevelEvent:
+                    if (gHasAppleEvents)
+                        AEProcessAppleEvent(&event);
+                    break;
             }
         }
         TEIdle(gActiveTE);
@@ -339,11 +373,19 @@ int main(void)
        (before any other update has occurred) doesn't render reliably. */
     DoUpdate(gWindow);
 
-    CountAppFiles(&message, &count);
-    if (count >= 1 && message == appOpen)
-        DoStartupOpen();
-    else
-        ShowSplashScreen();
+    /* With the Apple Event Manager (System 7) the Finder says what to do
+       at startup by an Open Application or Open Documents event, and the
+       splash screen or the document comes from the handlers in
+       appleevents.c once the event loop runs. Without it (System 6) the
+       Finder's old list is all there is, exactly as before. */
+    gHasAppleEvents = InitAppleEvents();
+    if (!gHasAppleEvents) {
+        CountAppFiles(&message, &count);
+        if (count >= 1 && message == appOpen)
+            DoStartupOpen();
+        else
+            ShowSplashScreen();
+    }
 
     EventLoop();
     return 0;

@@ -14,6 +14,8 @@
 #include <Files.h>
 #include <StandardFile.h>
 #include <SegLoad.h>
+#include <Gestalt.h>
+#include <AppleEvents.h>
 #include <Multiverse.h>
 #include <string.h>
 
@@ -81,6 +83,14 @@
 
 #define MAX_STYLE_OPS 512
 
+/* Not named by the Multiversal Interfaces: the kind of an osEvt (high
+   byte of its message) that says the app was switched out or back in,
+   the bit of that message that tells which, and the bit of Gestalt's
+   answer that says the Apple Event Manager is there. */
+#define kSuspendResumeMessage  1
+#define kResumeMask            1
+#define kAppleEventsPresentBit 0
+
 #define kNumZoomLevels 5
 #define kZoomBaselineIndex 2
 
@@ -140,6 +150,7 @@ extern MenuHandle gViewMenu;
 extern MenuHandle gEditMenu;
 extern Boolean gHideMarkdown;
 extern short gZoomIndex;
+extern Boolean gHasAppleEvents;
 
 extern UndoSnapshot gUndoStack[MAX_UNDO_LEVELS];
 extern short gUndoCount;
@@ -152,6 +163,7 @@ extern short gLinkCount;
 
 /* main.c */
 void UpdateMenuBarLook(void);
+void DoSuspendResume(Boolean resume);
 
 /* scrolling.c */
 void UpdateScrollbarRange(void);
@@ -200,6 +212,7 @@ void DoZoomReset(void);
 /* file.c */
 void SetViewMode(Boolean hideMarkdown);
 void DoStartupOpen(void);
+OSErr DoOpenFromFinder(StringPtr name, short vRefNum, long dirID);
 Boolean DoSaveAs(void);
 Boolean DoSave(void);
 Boolean ConfirmDiscardChanges(void);
@@ -209,5 +222,8 @@ void DoNewFile(void);
 /* splash.c */
 void ShowSplashScreen(void);
 void ShowAboutBox(void);
+
+/* appleevents.c */
+Boolean InitAppleEvents(void);
 
 #endif
