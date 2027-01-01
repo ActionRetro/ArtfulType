@@ -105,6 +105,34 @@ void DoStartupOpen(void)
     ClrAppFiles(1);
 }
 
+/*
+    Opens a document named the System 7 way (volume, directory ID, name),
+    as an Open Documents Apple event does. Everything else in this file
+    names a file by a name and a vRefNum, which Standard File and the
+    Finder's old startup list give as a working directory -- so make a
+    working directory for the document's folder and carry on as they do.
+*/
+OSErr DoOpenFromFinder(StringPtr name, short vRefNum, long dirID)
+{
+    WDPBRec pb;
+    OSErr err;
+
+    pb.ioCompletion = NULL;
+    pb.ioNamePtr = NULL;
+    pb.ioVRefNum = vRefNum;
+    pb.ioWDProcID = 'ArtT';
+    pb.ioWDDirID = dirID;
+    err = PBOpenWDSync(&pb);
+    if (err != noErr)
+        return err;
+
+    BlockMove(name, gFileName, name[0] + 1);
+    gVRefNum = pb.ioVRefNum;
+    gHaveFile = true;
+    ReadFile(gFileName, gVRefNum);
+    return noErr;
+}
+
 Boolean DoSaveAs(void)
 {
     SFReply reply;

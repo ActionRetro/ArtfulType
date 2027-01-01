@@ -15,6 +15,7 @@ add_application(ArtfulType
     zoom.c
     file.c
     splash.c
+    appleevents.c
     main.r
     CREATOR "ArtT"
     )
