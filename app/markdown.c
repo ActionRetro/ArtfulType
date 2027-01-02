@@ -74,15 +74,27 @@ void RestoreDrawing(TEHandle te, Rect *saved)
 #define kTagMask 0x0FFF
 #define HCH(i) ((*(**gHiddenTE).hText)[i])
 
+/* The two fonts' numbers: looked up by name once, not for every run. */
+static short gTimesFont, gMonacoFont;
+
+static void FindFonts(void)
+{
+    if (gMonacoFont == 0) {
+        GetFNum("\pTimes", &gTimesFont);
+        GetFNum("\pMonaco", &gMonacoFont);
+    }
+}
+
 static void StyleForAttr(unsigned short attr, unsigned short link, TextStyle *ts)
 {
     short kind = MD_KIND(attr);
     short base = CurrentFontSize();
 
+    FindFonts();
     if ((attr & MD_CODE) || kind == MD_KIND_CODE || kind == MD_KIND_TABLE)
-        GetFNum("\pMonaco", &ts->tsFont);
+        ts->tsFont = gMonacoFont;
     else
-        GetFNum("\pTimes", &ts->tsFont);
+        ts->tsFont = gTimesFont;
 
     ts->tsFace = normal;
     if ((attr & MD_BOLD) || (kind >= 1 && kind <= 6))
@@ -289,6 +301,122 @@ static void ApplyRuns(TEHandle te, long offset, Handle runsH, long nRuns, long t
     }
 }
 
+static void SetBaseStyle(TEHandle te);
+
+/* How tall a line of text in this font is, and how far above its
+   baseline it reaches: what TextEdit wants to be told with a style. */
+static void LineMetrics(short font, short size, Style face, short *height, short *ascent)
+{
+    static struct {
+        short font, size, height, ascent;
+        Style face;
+    } cache[16];
+    static short used = 0, next = 0;
+    GrafPtr savePort;
+    short saveFont, saveSize;
+    Style saveFace;
+    FontInfo info;
+    short k;
+
+    for (k = 0; k < used; k++)
+        if (cache[k].font == font && cache[k].size == size && cache[k].face == face) {
+            *height = cache[k].height;
+            *ascent = cache[k].ascent;
+            return;
+        }
+
+    GetPort(&savePort);
+    SetPort(gWindow);
+    saveFont = gWindow->txFont;
+    saveSize = gWindow->txSize;
+    saveFace = gWindow->txFace;
+    TextFont(font);
+    TextSize(size);
+    TextFace(face);
+    GetFontInfo(&info);
+    TextFont(saveFont);
+    TextSize(saveSize);
+    TextFace(saveFace);
+    SetPort(savePort);
+
+    *height = info.ascent + info.descent + info.leading;
+    *ascent = info.ascent;
+    cache[next].font = font;
+    cache[next].size = size;
+    cache[next].face = face;
+    cache[next].height = *height;
+    cache[next].ascent = *ascent;
+    next = (next + 1) % 16;
+    if (used < 16)
+        used++;
+}
+
+/*
+    Puts text in at te's selection with the styles of the runs, all in
+    one call to TextEdit. Setting the style of one run after another
+    (ApplyRuns) has TextEdit work out the lines of the text again for
+    every run, which for a few pages takes a Mac Plus many seconds.
+*/
+static void InsertStyled(TEHandle te, Handle textH, long textLen, Handle runsH, long nRuns)
+{
+    long count = nRuns + 1;
+    StScrpHandle scrap;
+    short n = 0;
+    long k;
+
+    scrap = (StScrpHandle) NewHandle(sizeof(short) + count * sizeof(ScrpSTElement));
+    if (scrap == NULL) {
+        long start = (**te).selStart;
+
+        HLock(textH);
+        TEInsert(*textH, textLen, te);
+        HUnlock(textH);
+        TESetSelect((short) start, (short) (start + textLen), te);
+        SetBaseStyle(te);
+        ApplyRuns(te, start, runsH, nRuns, textLen);
+        TESetSelect((short) (start + textLen), (short) (start + textLen), te);
+        return;
+    }
+
+    for (k = -1; k < nRuns; k++) {
+        MdRun r;
+        TextStyle ts;
+        ScrpSTElement *el;
+
+        if (k < 0) {
+            /* what comes before the first run is plain text */
+            if (nRuns > 0 && ((MdRun *) *runsH)[0].start == 0)
+                continue;
+            r.start = 0;
+            r.attr = 0;
+            r.link = 0;
+        } else
+            r = ((MdRun *) *runsH)[k];
+        StyleForAttr(r.attr, r.link, &ts);
+        el = &(**scrap).scrpStyleTab[n++];
+        el->scrpStartChar = r.start;
+        el->scrpFont = ts.tsFont;
+        el->scrpFace = ts.tsFace;
+        el->filler = 0;
+        el->scrpSize = ts.tsSize;
+        el->scrpColor = ts.tsColor;
+        {
+            short height, ascent;
+
+            LineMetrics(ts.tsFont, ts.tsSize, ts.tsFace, &height, &ascent);
+            el = &(**scrap).scrpStyleTab[n - 1];
+            el->scrpHeight = height;
+            el->scrpAscent = ascent;
+        }
+    }
+    (**scrap).scrpNStyles = n;
+
+    HLock(textH);
+    TEStyleInsert(*textH, textLen, scrap, te);
+    HUnlock(textH);
+    DisposeHandle((Handle) scrap);
+}
+
 /*
     Runs MdParse over srcH, with as many runs as it turns out to need,
     and gives back the text in a new handle. Links and code blocks found
@@ -386,14 +514,8 @@ void BuildHiddenView(void)
 
     TESetSelect(0, 32767, gHiddenTE);
     TEDelete(gHiddenTE);
-    HLock(outH);
-    TEInsert(*outH, outLen, gHiddenTE);
-    HUnlock(outH);
+    InsertStyled(gHiddenTE, outH, outLen, runsH, nRuns);
     DisposeHandle(outH);
-
-    TESetSelect(0, 32767, gHiddenTE);
-    SetBaseStyle(gHiddenTE);
-    ApplyRuns(gHiddenTE, 0, runsH, nRuns, outLen);
     DisposeHandle(runsH);
 
     TESetSelect(0, 0, gHiddenTE);
@@ -418,6 +540,7 @@ void SyncHiddenToCanonical(void)
     long len;
     long nRuns;
     long outLen;
+    long cap;
     Rect savedViewRect;
     MdTables tab;
 
@@ -438,21 +561,36 @@ void SyncHiddenToCanonical(void)
     GetTables(&tab);
     HLock(srcH);
     HLock(runsH);
-    outLen = MdEmit(*srcH, len, (MdRun *) *runsH, nRuns, true, NULL, &tab);
-    outH = NewHandle(outLen);
+    /* Written once, into more room than it is likely to need; only if
+       that was not enough, a second time into what it does need. */
+    cap = len + len / 4 + 2048;
+    outH = NewHandle(cap);
+    if (outH == NULL) {
+        cap = 0;
+        outH = NewHandle(0);
+    }
     HLock(outH);
-    MdEmit(*srcH, len, (MdRun *) *runsH, nRuns, true, *outH, &tab);
+    outLen = MdEmitCap(*srcH, len, (MdRun *) *runsH, nRuns, true, *outH, cap, &tab);
+    HUnlock(outH);
+    if (outLen > cap) {
+        SetHandleSize(outH, outLen);
+        HLock(outH);
+        MdEmit(*srcH, len, (MdRun *) *runsH, nRuns, true, *outH, &tab);
+        HUnlock(outH);
+    }
     HUnlock(srcH);
     DisposeHandle(runsH);
 
     SuppressDrawing(gTE, &savedViewRect);
 
+    /* In with its one plain style, rather than styled afterwards. */
     TESetSelect(0, 32767, gTE);
     TEDelete(gTE);
-    TEInsert(*outH, outLen, gTE);
+    runsH = NewHandle(0);
+    InsertStyled(gTE, outH, outLen, runsH, 0);
+    DisposeHandle(runsH);
     DisposeHandle(outH);
-
-    ClearStyles();
+    TESetSelect(0, 0, gTE);
 
     RestoreDrawing(gTE, &savedViewRect);
 
@@ -540,18 +678,8 @@ void InsertMarkdownAsStyled(Handle srcH, long srcLen, TEHandle te)
                               gLinkCount, gFenceCount, kTextMax - (**te).teLength,
                               &outH, &outLen, &nRuns);
 
-    HLock(outH);
-    TEInsert(*outH, outLen, te);
-    HUnlock(outH);
+    InsertStyled(te, outH, outLen, runsH, nRuns);
     DisposeHandle(outH);
-
-    /* TEInsert's new text inherits whatever style was at the
-       insertion point -- normalize the whole pasted range to plain
-       before applying the styles parsed above, the same order
-       BuildHiddenView uses for the same reason. */
-    TESetSelect(insertStart, (short) (insertStart + outLen), te);
-    SetBaseStyle(te);
-    ApplyRuns(te, insertStart, runsH, nRuns, outLen);
     DisposeHandle(runsH);
 
     TESetSelect((short) (insertStart + outLen), (short) (insertStart + outLen), te);
@@ -1122,13 +1250,8 @@ static void RealignTable(long pos, Boolean returnTyped)
     runsH = ParseMarkdown(md, mdLen, MD_OPT_LINE_START, gLinkCount, gFenceCount,
                           kTextMax - (**gHiddenTE).teLength, &outH, &outLen, &nRuns);
     DisposeHandle(md);
-    HLock(outH);
-    TEInsert(*outH, outLen, gHiddenTE);
-    HUnlock(outH);
+    InsertStyled(gHiddenTE, outH, outLen, runsH, nRuns);
     DisposeHandle(outH);
-    TESetSelect((short) blockStart, (short) (blockStart + outLen), gHiddenTE);
-    SetBaseStyle(gHiddenTE);
-    ApplyRuns(gHiddenTE, blockStart, runsH, nRuns, outLen);
 
     if (count >= 0)
         caret = blockStart + RealToPos((**gHiddenTE).hText, blockStart, outLen,
@@ -1436,7 +1559,7 @@ static Boolean QuickTableRow(long rowStart, long rowEnd)
     long topEnd, width, i, k;
     long n = 0;
     short lines = 0;
-    Handle newRuns;
+    Handle newRuns, textH;
     char buf[260];
     MdRun *r;
     unsigned short tableAttr = MD_KIND_TABLE << MD_KIND_SHIFT;
@@ -1482,10 +1605,9 @@ static Boolean QuickTableRow(long rowStart, long rowEnd)
     }
 
     TESetSelect((short) rowEnd, (short) rowEnd, gHiddenTE);
-    TEInsert(buf, width + 1, gHiddenTE);
-    TESetSelect((short) rowEnd, (short) (rowEnd + width + 1), gHiddenTE);
-    SetBaseStyle(gHiddenTE);
-    ApplyRuns(gHiddenTE, rowEnd, newRuns, n, width + 1);
+    PtrToHand(buf, &textH, width + 1);
+    InsertStyled(gHiddenTE, textH, width + 1, newRuns, n);
+    DisposeHandle(textH);
     DisposeHandle(newRuns);
     TESetSelect((short) (rowEnd + 3), (short) (rowEnd + 3), gHiddenTE);
     return true;

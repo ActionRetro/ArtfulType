@@ -8,6 +8,25 @@ static void RefreshActiveView(void)
         ClearStyles();
 }
 
+/*
+    gTE holds the markdown whichever view is shown, and TextEdit works
+    out where its lines wrap every time text is put into it: every save
+    and every start of a run of typing in Writer mode, for a few pages
+    a couple of seconds on a Mac Plus each time. While it is not the
+    view shown it is told to break lines only where the text does,
+    which takes TextEdit next to no time.
+*/
+void SetCanonicalWrap(Boolean wrap)
+{
+    short want = wrap ? 0 : -1;
+
+    if ((**gTE).crOnly == want)
+        return;
+    (**gTE).crOnly = want;
+    if (wrap)
+        TECalText(gTE);
+}
+
 void SetViewMode(Boolean hideMarkdown)
 {
     if (hideMarkdown == gHideMarkdown)
@@ -20,9 +39,11 @@ void SetViewMode(Boolean hideMarkdown)
     if (hideMarkdown) {
         BuildHiddenView();
         gActiveTE = gHiddenTE;
+        SetCanonicalWrap(false);
     } else {
         SyncHiddenToCanonical();
         gActiveTE = gTE;
+        SetCanonicalWrap(true);
     }
 
     TEActivate(gActiveTE);

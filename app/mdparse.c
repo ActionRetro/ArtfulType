@@ -77,6 +77,48 @@ short MdIsBullet(char c)
     return c == MD_BULLET || c == MD_BULLET_2 || c == MD_BULLET_3;
 }
 
+/* Characters that can make a line more than plain text, and the ones
+   IsPunct is true of: looked up here in the loops that go over every
+   character of a document. */
+static char gSpecial[256];
+static char gPunct[256];
+
+static void InitTables(void)
+{
+    static const char kChars[] = "*_`[\\|#~";
+    short k;
+
+    if (gSpecial['*'])
+        return;
+    for (k = 0; kChars[k] != 0; k++)
+        gSpecial[(unsigned char) kChars[k]] = 1;
+    for (k = 0; k < 256; k++)
+        gPunct[k] = (char) IsPunct((char) k);
+}
+
+/* n characters of plain text, all at once. */
+static void PutPlain(Parser *p, const char *s, long n)
+{
+    long i;
+
+    if (n <= 0)
+        return;
+    if (p->nRuns == 0 || p->runs[p->nRuns - 1].attr != 0 || p->runs[p->nRuns - 1].link != 0) {
+        if (p->nRuns >= p->maxRuns)
+            p->overflow = 1;
+        else {
+            MdRun *r = &p->runs[p->nRuns++];
+
+            r->start = p->outLen;
+            r->attr = 0;
+            r->link = 0;
+        }
+    }
+    for (i = 0; i < n; i++)
+        p->out[p->outLen + i] = s[i];
+    p->outLen += n;
+}
+
 static void Put(Parser *p, char c, unsigned short attr, unsigned short link)
 {
     if (p->nRuns == 0 || p->runs[p->nRuns - 1].attr != attr ||
@@ -757,6 +799,7 @@ static void Inline(Parser *p, long s, long e, unsigned short base, unsigned shor
     short n = 0, di = 0;
     short depthB[2], depthI[2];
     short plain = p->options & MD_OPT_PLAIN;
+    unsigned short cur;
     long i, j, k, cb, cp;
 
     /* First find the emphasis markers and pair them up... */
@@ -764,7 +807,9 @@ static void Inline(Parser *p, long s, long e, unsigned short base, unsigned shor
     while (i < e) {
         char c = src[i];
 
-        if (c == '\\' && i + 1 < e && IsPunct(src[i + 1])) {
+        if (!gSpecial[(unsigned char) c]) {
+            i++;
+        } else if (c == '\\' && i + 1 < e && IsPunct(src[i + 1])) {
             i += 2;
         } else if (c == '`') {
             j = CodeClose(src, i, e);
@@ -811,10 +856,18 @@ static void Inline(Parser *p, long s, long e, unsigned short base, unsigned shor
 
     /* ...then write the text out without them. */
     depthB[0] = depthB[1] = depthI[0] = depthI[1] = 0;
+    cur = base;
     i = s;
     while (i < e) {
         char c = src[i];
-        unsigned short cur = EmphAttr(base, depthB, depthI);
+
+        /* most characters are just text, in whatever is open */
+        if (!gSpecial[(unsigned char) c]) {
+            Put(p, c, cur, link);
+            i++;
+            continue;
+        }
+        cur = EmphAttr(base, depthB, depthI);
 
         if (c == '\\' && i + 1 < e && IsPunct(src[i + 1])) {
             if (plain) {
@@ -858,6 +911,7 @@ static void Inline(Parser *p, long s, long e, unsigned short base, unsigned shor
             } else
                 for (k = i; k < r; k++)
                     Put(p, c, cur | MD_LIT, link);
+            cur = EmphAttr(base, depthB, depthI);
             i = r;
         } else {
             Put(p, c, (c == '[') ? (cur | MD_LIT) : cur, link);
@@ -955,6 +1009,7 @@ typedef struct {
     char *out;
     long n;
     const MdTables *tab;
+    long cap;           /* how much room out has */
     const char *cmp;    /* if set, compare with this instead of writing */
     long cmpLen;
     short bad;
@@ -966,12 +1021,12 @@ typedef struct {
 enum { kLink, kBold, kItalic, kCode, kLevels };
 enum { kText, kMarker, kBare };
 
-static void Raw(Emitter *e, char c)
+static inline void Raw(Emitter *e, char c)
 {
     if (e->cmp != 0) {
         if (e->n >= e->cmpLen || e->cmp[e->n] != c)
             e->bad = 1;
-    } else if (e->out != 0)
+    } else if (e->out != 0 && e->n < e->cap)
         e->out[e->n] = c;
     e->n++;
 }
@@ -1237,6 +1292,38 @@ static void EmitInline(Emitter *e, long ls, long le)
         short k, t, m;
         char c = 0;
 
+        /* Plain text with nothing open: no marker starts or ends here.
+           Most of a document is this. */
+        if (i < le && sp == 0) {
+            a = AttrAt(e, i, &link);
+            if (!(a & MD_INLINE_MASK)) {
+                /* ...and the rest of its run is the same */
+                long runEnd = le;
+                short simple = (MD_MARK(a) == 0 && !(a & (MD_ESC | MD_LIT)));
+
+                if (e->nRuns > 0) {
+                    if (e->runs[e->ri].start > i)
+                        runEnd = e->runs[e->ri].start;
+                    else if (e->ri + 1 < e->nRuns)
+                        runEnd = e->runs[e->ri + 1].start;
+                    if (runEnd > le)
+                        runEnd = le;
+                }
+                do {
+                    char ch = e->txt[i];
+
+                    if (simple && e->pend == 0 && !gPunct[(unsigned char) ch]) {
+                        Raw(e, ch);
+                        e->last = ch;
+                        e->lastMarker = 0;
+                    } else
+                        OutChar(e, i, le, a);
+                } while (++i < runEnd);
+                i--;
+                continue;
+            }
+        }
+
         want[kLink] = want[kBold] = want[kItalic] = want[kCode] = 0;
         if (i < le) {
             c = e->txt[i];
@@ -1370,6 +1457,7 @@ static void InitEmitter(Emitter *e, const char *txt, const MdRun *runs, long nRu
     e->nRuns = nRuns;
     e->ri = 0;
     e->out = 0;
+    e->cap = 0x7FFFFFFFL;
     e->n = 0;
     e->tab = tab;
     e->cmp = 0;
@@ -1399,12 +1487,20 @@ static void EmitFence(Emitter *e, unsigned char id, short closing)
 long MdEmit(const char *txt, long len, const MdRun *runs, long nRuns,
             short blocks, char *out, const MdTables *tables)
 {
+    return MdEmitCap(txt, len, runs, nRuns, blocks, out, 0x7FFFFFFFL, tables);
+}
+
+long MdEmitCap(const char *txt, long len, const MdRun *runs, long nRuns,
+               short blocks, char *out, long cap, const MdTables *tables)
+{
     Emitter e;
     long ls = 0;
     unsigned char block = 0;
 
+    InitTables();
     InitEmitter(&e, txt, runs, nRuns, tables);
     e.out = out;
+    e.cap = cap;
 
     while (ls <= len) {
         long le = ls;
@@ -1464,6 +1560,7 @@ long MdParse(const char *src, long len, short options, char *out, long outCap,
     st.inTable = 0;
     st.hideId = 0;
     st.listDepth = 0;
+    InitTables();
 
     while (ls <= len) {
         long le = ls;
@@ -1471,9 +1568,12 @@ long MdParse(const char *src, long len, short options, char *out, long outCap,
         long lineRuns = p.nRuns;
         short lineLinks = (tables != 0) ? tables->linkCount : 0;
         short blocks = (ls > 0 || (options & MD_OPT_LINE_START));
+        char special = 0;
 
-        while (le < len && src[le] != '\r')
+        while (le < len && src[le] != '\r') {
+            special |= gSpecial[(unsigned char) src[le]];
             le++;
+        }
 
         /* A code block without its fence lines: the lines between them,
            each with its line ending, and nothing of the fences. */
@@ -1494,6 +1594,27 @@ long MdParse(const char *src, long len, short options, char *out, long outCap,
             st.inTable = 0;
             ls = le + 1;
             continue;
+        }
+
+        /* A line of nothing but plain text, which is most of them, is
+           what it is: no need to take it apart and check that it goes
+           back together. Only a list item ("- ", "+ ", "1. ") can start
+           without one of the special characters. */
+        if (!special && !st.inFence) {
+            long t = ls;
+
+            while (t < le && src[t] == ' ')
+                t++;
+            if (!blocks || t >= le ||
+                (src[t] != '-' && src[t] != '+' && !(src[t] >= '0' && src[t] <= '9'))) {
+                if (blocks && le > ls && t == ls)
+                    st.listDepth = 0;
+                PutPlain(&p, src + ls, le - ls);
+                if (le < len)
+                    Put(&p, '\r', 0, 0);
+                ls = le + 1;
+                continue;
+            }
         }
 
         if (blocks)

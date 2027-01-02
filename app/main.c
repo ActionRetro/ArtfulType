@@ -139,6 +139,7 @@ static void MakeWindow(void)
     gTE = TEStyleNew(&viewRect, &viewRect);
     gHiddenTE = TEStyleNew(&viewRect, &viewRect);
     gActiveTE = gHideMarkdown ? gHiddenTE : gTE;
+    SetCanonicalWrap(!gHideMarkdown);
     TEActivate(gActiveTE);
 
     sbRect = viewRect;

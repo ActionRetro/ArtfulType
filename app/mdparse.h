@@ -115,6 +115,11 @@ long MdParse(const char *src, long len, short options, char *out, long outCap,
 long MdEmit(const char *txt, long len, const MdRun *runs, long nRuns,
             short blocks, char *out, const MdTables *tables);
 
+/* The same, writing no more than cap bytes to out: if what it returns
+   is more than cap, out was too small and holds only the start. */
+long MdEmitCap(const char *txt, long len, const MdRun *runs, long nRuns,
+               short blocks, char *out, long cap, const MdTables *tables);
+
 /* True if a fenced code block is still open at the end of txt. */
 short MdFenceOpenAt(const char *txt, long len);
 

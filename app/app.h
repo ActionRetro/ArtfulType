@@ -225,6 +225,7 @@ void InsertTableTemplate(void);
 Boolean FollowLinkAt(Point where);
 Boolean OpenLinkedFile(const unsigned char *path);
 void ScrollCaretToTop(void);
+void SetCanonicalWrap(Boolean wrap);
 void LoadZoomPref(void);
 void DoZoom(short direction);
 void DoZoomReset(void);
