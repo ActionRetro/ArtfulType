@@ -212,6 +212,7 @@ void DoCut(void)
     TEDelete(gActiveTE);
 
     gDirty = true;
+    gHiddenDirty = gHideMarkdown;
     gTypingRunActive = false;
     AdjustScrollbar();
 }
@@ -274,6 +275,7 @@ void DoPaste(void)
     }
 
     gDirty = true;
+    gHiddenDirty = gHideMarkdown;
     gTypingRunActive = false;
     AdjustScrollbar();
 }

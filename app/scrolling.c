@@ -187,6 +187,18 @@ void ScrollCaretIntoView(void)
     SyncScrollbarToOffset();
 }
 
+/* Scrolls the line the caret is on to the top of the window, as far
+   as the text goes. */
+void ScrollCaretToTop(void)
+{
+    short caretLine = LineContaining(gActiveTE, (**gActiveTE).selEnd);
+    long heightToLine = (caretLine > 0) ? TEGetHeight(caretLine, 0, gActiveTE) : 0;
+    short lineTop = (**gActiveTE).destRect.top + heightToLine;
+
+    TEScroll(0, (**gActiveTE).viewRect.top - lineTop, gActiveTE);
+    AdjustScrollbar();
+}
+
 static pascal void ScrollAction(ControlHandle control, short part)
 {
     short max, delta, desired;

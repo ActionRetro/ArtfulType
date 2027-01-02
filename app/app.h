@@ -17,6 +17,8 @@
 #include <Multiverse.h>
 #include <string.h>
 
+#include "mdparse.h"
+
 #define MARGIN_H     64
 #define MARGIN_TOP   32
 #define MARGIN_BOTTOM 24
@@ -47,8 +49,11 @@
 #define iH1      6
 #define iH2      7
 #define iH3      8
-#define iLink    10
-#define iNone    12
+#define iList    10
+#define iNumbered 11
+#define iTable   13
+#define iLink    15
+#define iNone    17
 
 #define kSaveChangesAlert 130
 #define kSaveBtn          1
@@ -75,11 +80,10 @@
 #define iZoomIn      4
 #define iZoomOut     5
 #define iZoomDefault 6
+#define iRefresh     8
 
 #define mHelp    132
 #define iAbout   1
-
-#define MAX_STYLE_OPS 512
 
 #define kNumZoomLevels 5
 #define kZoomBaselineIndex 2
@@ -124,6 +128,15 @@ typedef struct {
 */
 #define MAX_LINKS 64
 
+/*
+    The two fence lines of each code block in Writer mode, where they
+    are not part of the text: the opening one as a Pascal string, and at
+    offset 64 the closing one (see MdTables in mdparse.h). Which block a
+    line of code belongs to is in its style's tsColor.blue. Reset with
+    gLinkCount, and for the same reason.
+*/
+#define MAX_FENCES 32
+
 /* Global state -- actual storage lives in main.c */
 extern WindowPtr gWindow;
 extern TEHandle gTE;
@@ -134,6 +147,9 @@ extern Boolean gScrollBarVisible;
 extern Boolean gDone;
 extern Boolean gHaveFile;
 extern Boolean gDirty;
+/* Set when the Writer view has been changed and gTE's canonical
+   markdown has not been written again from it yet. */
+extern Boolean gHiddenDirty;
 extern Str255 gFileName;
 extern short gVRefNum;
 extern MenuHandle gViewMenu;
@@ -149,6 +165,9 @@ extern Boolean gTypingRunActive;
 
 extern Str255 gLinkURLs[MAX_LINKS + 1];
 extern short gLinkCount;
+
+extern unsigned char gFenceText[MAX_FENCES + 1][128];
+extern short gFenceCount;
 
 /* main.c */
 void UpdateMenuBarLook(void);
@@ -193,6 +212,22 @@ void DoSelectAll(void);
 
 /* zoom.c */
 short CurrentFontSize(void);
+short TableFontSize(short base);
+short CodeFontSize(short base);
+short StyleLineKind(const TextStyle *st);
+void RerenderWriterView(void);
+Boolean WriterKeyAllowed(char key);
+Boolean CaretInListItem(void);
+void ShiftListItems(Boolean outdent);
+void ToggleListHidden(Boolean numbered);
+void ToggleListMarkdown(Boolean numbered);
+void InsertTableTemplate(void);
+Boolean FollowLinkAt(Point where);
+Boolean OpenLinkedFile(const unsigned char *path);
+void ScrollCaretToTop(void);
+void SetCanonicalWrap(Boolean wrap);
+Boolean CaretInTableRow(void);
+void TableTab(Boolean back);
 void LoadZoomPref(void);
 void DoZoom(short direction);
 void DoZoomReset(void);
