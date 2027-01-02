@@ -1613,6 +1613,186 @@ static Boolean QuickTableRow(long rowStart, long rowEnd)
     return true;
 }
 
+/* ---- Tab in a table ---- */
+
+/* A "|" that stands between two cells: not one written "\|" in a cell. */
+static Boolean IsBarAt(long pos)
+{
+    return HCH(pos) == '|' && !(pos > 0 && HCH(pos - 1) == '\\');
+}
+
+static long LineEndAt(long lineStart)
+{
+    long len = (**gHiddenTE).teLength;
+
+    while (lineStart < len && HCH(lineStart) != '\r')
+        lineStart++;
+    return lineStart;
+}
+
+/* The row with the rule under a table's header. */
+static Boolean IsRuleLine(long lineStart)
+{
+    long end = LineEndAt(lineStart);
+    long i;
+
+    for (i = lineStart; i < end; i++)
+        if (HCH(i) == '=' && (TagAt(i) & MD_JOIN))
+            return true;
+    return false;
+}
+
+/* A row of a table that has cells to be in. */
+static Boolean IsCellRow(long lineStart)
+{
+    return lineStart >= 0 && lineStart < (**gHiddenTE).teLength &&
+           HCH(lineStart) != '\r' && IsTableLineAt(lineStart) &&
+           !IsBorderLine(lineStart) && !IsRuleLine(lineStart);
+}
+
+/* Selects what is in the cell between the bars at b1 and b2, or puts
+   the caret in it if it is empty. */
+static void SelectCell(long b1, long b2)
+{
+    long s = b1 + 1;
+    long e = b2;
+
+    while (s < e && (TagAt(s) & MD_PAD))
+        s++;
+    while (e > s && (TagAt(e - 1) & MD_PAD))
+        e--;
+    if (s == e) {
+        /* after the space that every cell starts with */
+        s = e = (b1 + 1 < b2 && HCH(b1 + 1) == ' ') ? b1 + 2 : b1 + 1;
+        if (s > b2)
+            s = e = b2;
+    }
+    TESetSelect((short) s, (short) e, gHiddenTE);
+}
+
+/* The bars of the first (or last) cell of the row at lineStart. */
+static Boolean EdgeCell(long lineStart, Boolean last, long *b1, long *b2)
+{
+    long end = LineEndAt(lineStart);
+    long i;
+
+    *b1 = *b2 = -1;
+    for (i = lineStart; i < end; i++) {
+        if (!IsBarAt(i))
+            continue;
+        if (*b1 < 0)
+            *b1 = i;
+        else if (*b2 < 0 || last) {
+            if (*b2 >= 0)
+                *b1 = *b2;
+            *b2 = i;
+            if (!last)
+                break;
+        }
+    }
+    return *b2 >= 0;
+}
+
+Boolean CaretInTableRow(void)
+{
+    long lineStart = (**gHiddenTE).selEnd;
+
+    while (lineStart > 0 && HCH(lineStart - 1) != '\r')
+        lineStart--;
+    /* the rule under the header too: Tab leaves it for a cell */
+    return IsCellRow(lineStart) ||
+           (lineStart < (**gHiddenTE).teLength && IsTableLineAt(lineStart) &&
+            IsRuleLine(lineStart));
+}
+
+static Boolean QuickTableRow(long rowStart, long rowEnd);
+
+/*
+    Tab in a row of a table: to the next cell, whose text is selected so
+    that it can be typed over; from the last cell of a row to the first
+    of the next, and from the last cell of the table to a new row.
+    Shift-Tab goes the other way. From the rule under the header Tab
+    goes to the first cell under it, and Shift-Tab to the last cell of
+    the header. A row that is out of line after what was typed into it
+    is lined up again first.
+*/
+void TableTab(Boolean back)
+{
+    long caret = back ? (**gHiddenTE).selStart : (**gHiddenTE).selEnd;
+    long lineStart = caret;
+    long lineEnd, other, b1 = -1, b2 = -1, i;
+    Boolean rule;
+
+    while (lineStart > 0 && HCH(lineStart - 1) != '\r')
+        lineStart--;
+    lineEnd = LineEndAt(lineStart);
+
+    /* Out of line: longer or shorter than the line above it. */
+    other = PrevLineStart(lineStart);
+    if (other >= 0 && IsTableLineAt(other) &&
+        LineEndAt(other) - other != lineEnd - lineStart) {
+        TESetSelect((short) caret, (short) caret, gHiddenTE);
+        RealignTable(lineStart, false);
+        caret = (**gHiddenTE).selEnd;
+        lineStart = caret;
+        while (lineStart > 0 && HCH(lineStart - 1) != '\r')
+            lineStart--;
+        lineEnd = LineEndAt(lineStart);
+        if (!IsCellRow(lineStart) && !IsRuleLine(lineStart))
+            return;
+    }
+    rule = IsRuleLine(lineStart);
+
+    if (!back) {
+        for (i = caret; !rule && i < lineEnd && b1 < 0; i++)
+            if (IsBarAt(i))
+                b1 = i;
+        for (i = b1 + 1; b1 >= 0 && i < lineEnd && b2 < 0; i++)
+            if (IsBarAt(i))
+                b2 = i;
+        if (b2 < 0) {
+            /* past the end of the row: the next one that has cells */
+            long next = lineEnd + 1;
+
+            while (next < (**gHiddenTE).teLength && IsRuleLine(next))
+                next = LineEndAt(next) + 1;
+            if (IsCellRow(next)) {
+                if (!EdgeCell(next, false, &b1, &b2))
+                    return;
+            } else {
+                /* there is none: a new row, as Return makes */
+                PushUndoSnapshot();
+                gDirty = true;
+                gHiddenDirty = true;
+                TESetSelect((short) lineEnd, (short) lineEnd, gHiddenTE);
+                if (!QuickTableRow(lineStart, lineEnd))
+                    RealignTable(lineStart, true);
+                caret = (**gHiddenTE).selEnd;
+                SetAttrStyle(caret, caret, MD_KIND_TABLE << MD_KIND_SHIFT, 0);
+                InvalidateHeightCache();
+                return;
+            }
+        }
+    } else {
+        /* the bar the caret's cell starts with, and the one before it */
+        for (i = caret - 1; !rule && i >= lineStart && b2 < 0; i--)
+            if (IsBarAt(i))
+                b2 = i;
+        for (i = b2 - 1; b2 >= 0 && i >= lineStart && b1 < 0; i--)
+            if (IsBarAt(i))
+                b1 = i;
+        if (b1 < 0) {
+            long prev = PrevLineStart(lineStart);
+
+            while (prev >= 0 && IsRuleLine(prev))
+                prev = PrevLineStart(prev);
+            if (!IsCellRow(prev) || !EdgeCell(prev, true, &b1, &b2))
+                return;
+        }
+    }
+    SelectCell(b1, b2);
+}
+
 /*
     Return was typed.
 
@@ -1748,6 +1928,11 @@ static void ReturnTyped(void)
             TEInsert("\r\r", n, gHiddenTE);
             TESetSelect((short) at, (short) (at + n), gHiddenTE);
             SetBaseStyle(gHiddenTE);
+            /* Where the first of them ends the border line itself, it is
+               in the table's style: as ordinary text it would make that
+               line as tall as a line of text, with a gap above it. */
+            if (after == 2)
+                SetAttrStyle(at, at + 1, MD_KIND_TABLE << MD_KIND_SHIFT, 0);
             TESetSelect((short) (at + after), (short) (at + after), gHiddenTE);
         } else if (!QuickTableRow(prevStart, lineEnd))
             RealignTable(prevStart, true);

@@ -313,6 +313,13 @@ static void EventLoop(void)
                         }
                     } else if (gHideMarkdown && isContentKey && !WriterKeyAllowed(key)) {
                         SysBeep(1);
+                    } else if (gHideMarkdown && key == '\t' && CaretInTableRow()) {
+                        /* Tab in a table goes to the next cell, Shift-Tab
+                           to the one before */
+                        gTypingRunActive = false;
+                        TableTab((event.modifiers & shiftKey) != 0);
+                        ScrollCaretIntoView();
+                        UpdateScrollbarRange();
                     } else if (gHideMarkdown && key == '\t' && CaretInListItem()) {
                         /* Tab in a list item moves it in, Shift-Tab out */
                         PushUndoSnapshot();

@@ -6,7 +6,7 @@ A distraction-free Markdown writing app for classic 68k Macintosh computers (Sys
 
 ## Features
 
-- **Writer mode** — live Markdown-to-rich-text formatting as you type (bold, italic, code, headings, links, lists); code blocks are shown in a fixed-width font and tables with their columns lined up inside a border; Tab and Shift-Tab move a list item in and out; Refresh (Cmd-R) in the View menu lines everything up again after edits; Cmd-click a link to jump to a heading (`#name`) or open another Markdown file (`notes/todo.md`)
+- **Writer mode** — live Markdown-to-rich-text formatting as you type (bold, italic, code, headings, links, lists); code blocks are shown in a fixed-width font and tables with their columns lined up inside a border; Tab and Shift-Tab move a list item in and out, and move between the cells of a table; Refresh (Cmd-R) in the View menu lines everything up again after edits; Cmd-click a link to jump to a heading (`#name`) or open another Markdown file (`notes/todo.md`)
 - **Markdown mode** — plain raw-syntax editing
 - Links: type `[text](url)` inline, or select text and use Style → Link
 - Cut/Copy/Paste and multi-level Undo/Redo, with standard keyboard shortcuts

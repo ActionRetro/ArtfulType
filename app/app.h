@@ -226,6 +226,8 @@ Boolean FollowLinkAt(Point where);
 Boolean OpenLinkedFile(const unsigned char *path);
 void ScrollCaretToTop(void);
 void SetCanonicalWrap(Boolean wrap);
+Boolean CaretInTableRow(void);
+void TableTab(Boolean back);
 void LoadZoomPref(void);
 void DoZoom(short direction);
 void DoZoomReset(void);

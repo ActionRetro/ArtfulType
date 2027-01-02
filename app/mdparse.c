@@ -1402,6 +1402,29 @@ static void EmitInline(Emitter *e, long ls, long le)
     Flush(e);
 }
 
+/* One character of a row of a table. */
+static void EmitTableChar(Emitter *e, long i)
+{
+    unsigned short link;
+    unsigned short a = AttrAt(e, i, &link);
+    long k;
+
+    if (a & MD_JOIN) {
+        /* of the rule: a "-" may stand for more (see RuleDashes) */
+        Raw(e, (a & MD_PAD) ? ':' : '-');
+        for (k = (a & MD_PAD) ? 0 : link; k > 0; k--)
+            Raw(e, '-');
+        return;
+    }
+    /* with the spaces that were around its cells (see Strip) */
+    for (k = link >> 8; k > 0; k--)
+        Raw(e, ' ');
+    if (!(a & MD_PAD))
+        Raw(e, e->txt[i]);
+    for (k = link & 0xFF; k > 0; k--)
+        Raw(e, ' ');
+}
+
 static void EmitLine(Emitter *e, long ls, long le, short blocks)
 {
     short kind = 0;
@@ -1416,25 +1439,51 @@ static void EmitLine(Emitter *e, long ls, long le, short blocks)
         kind = MD_KIND(AttrAt(e, ls, &link));
 
     if (kind == MD_KIND_TABLE) {
-        for (i = ls; i < le; i++) {
-            unsigned short a = AttrAt(e, i, &link);
+        i = ls;
+        while (i < le) {
+            long j, k;
+            long firstJoin = -1, lastJoin = -1, firstColon = -1, lastColon = -1;
 
-            long k;
-
-            if (a & MD_JOIN) {
-                /* of the rule: a "-" may stand for more (see RuleDashes) */
-                Raw(e, (a & MD_PAD) ? ':' : '-');
-                for (k = (a & MD_PAD) ? 0 : link; k > 0; k--)
-                    Raw(e, '-');
+            if (e->txt[i] == '|') {
+                EmitTableChar(e, i);
+                i++;
                 continue;
             }
-            /* with the spaces that were around its cells (see Strip) */
-            for (k = link >> 8; k > 0; k--)
-                Raw(e, ' ');
-            if (!(a & MD_PAD))
-                Raw(e, e->txt[i]);
-            for (k = link & 0xFF; k > 0; k--)
-                Raw(e, ' ');
+            /* One cell. In the rule under the header, a ":" typed at
+               the left or right end of a cell says how the column is
+               to be lined up from now on, instead of what the rule
+               said (which is not shown: see TableRow). */
+            for (j = i; j < le && e->txt[j] != '|'; j++) {
+                unsigned short a = AttrAt(e, j, &link);
+
+                if (a & MD_JOIN) {
+                    if (firstJoin < 0)
+                        firstJoin = j;
+                    lastJoin = j;
+                } else if (e->txt[j] == ':' && !(a & MD_PAD)) {
+                    if (firstColon < 0)
+                        firstColon = j;
+                    lastColon = j;
+                }
+            }
+            if (firstJoin >= 0 && firstColon >= 0) {
+                short left = (firstColon < firstJoin);
+                short right = (lastColon > lastJoin);
+
+                if (left || right) {
+                    Raw(e, left ? ':' : '-');
+                    Raw(e, '-');
+                    Raw(e, right ? ':' : '-');
+                } else {
+                    /* one in the middle means nothing: as it was */
+                    for (k = i; k < j; k++)
+                        if (AttrAt(e, k, &link) & MD_JOIN)
+                            EmitTableChar(e, k);
+                }
+            } else
+                for (k = i; k < j; k++)
+                    EmitTableChar(e, k);
+            i = j;
         }
     } else if (kind == MD_KIND_CODE || kind == MD_KIND_VERBATIM) {
         for (i = ls; i < le; i++)
