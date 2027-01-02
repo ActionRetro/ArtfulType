@@ -185,6 +185,55 @@ Boolean DoOpenFile(void)
     return true;
 }
 
+/*
+    Opens the file a link points at: path is a Macintosh path, read from
+    the folder the document in the window is in (see MdLinkToMacPath).
+    The folder the file is in becomes a working directory, so that the
+    file is then known by its own name there like any other, and its
+    own links are read from its own folder.
+*/
+Boolean OpenLinkedFile(const unsigned char *path)
+{
+    Str255 dir;
+    Str255 leaf;
+    short cut = 0;
+    short k;
+    short vRefNum = gHaveFile ? gVRefNum : 0;
+    FInfo info;
+
+    for (k = 1; k <= path[0]; k++)
+        if (path[k] == ':')
+            cut = k;
+    leaf[0] = path[0] - cut;
+    BlockMove(path + cut + 1, leaf + 1, leaf[0]);
+    if (leaf[0] == 0)
+        return false;
+
+    if (cut > 0) {
+        WDPBRec pb;
+
+        dir[0] = cut;
+        BlockMove(path + 1, dir + 1, cut);
+        pb.ioNamePtr = dir;
+        pb.ioVRefNum = vRefNum;
+        pb.ioWDProcID = 'ArtT';
+        pb.ioWDDirID = 0;
+        if (PBOpenWDSync(&pb) != noErr)
+            return false;
+        vRefNum = pb.ioVRefNum;
+    }
+    if (GetFInfo(leaf, vRefNum, &info) != noErr)
+        return false;
+    if (!ConfirmDiscardChanges())
+        return true;
+
+    BlockMove(leaf, gFileName, leaf[0] + 1);
+    gVRefNum = vRefNum;
+    gHaveFile = true;
+    ReadFile(gFileName, gVRefNum);
+    return true;
+}
+
 void DoNewFile(void)
 {
     TESetSelect(0, 32767, gTE);

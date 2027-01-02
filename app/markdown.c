@@ -34,16 +34,20 @@ void ClearStyles(void)
     TESetSelect(savedStart, savedEnd, gTE);
 }
 
-typedef struct {
-    short start, end, kind, level;
-    short linkID;
-} StyleOp;
 
 /*
-    Builds gHiddenTE from gTE's canonical markdown text, stripping the
-    delimiter characters themselves (**, *, `, [](), leading #s) and
-    recording where the surviving text landed so styling can be applied
-    afterward, in the stripped buffer's own coordinates.
+    Writer mode: gHiddenTE holds the text of gTE's canonical markdown
+    with the markers taken out, and shows what they meant as TextEdit
+    styles. mdparse.c does the taking apart and putting back; the
+    functions here turn its runs into styles and styles into runs.
+
+    What a style cannot show (see the MD_ bits above MD_INLINE_MASK in
+    mdparse.h) is kept in tsColor.green, next to the link ID that is
+    already kept in tsColor.red; tsColor.blue says which code block a
+    line belongs to, when its fence lines are not in the text (they are
+    in gFenceText). TextEdit carries all three along with the text
+    through every insert and delete. They are small numbers, so the
+    text is still drawn black.
 */
 /*
     gTE and gHiddenTE are both bound to gWindow (a TE record draws into
@@ -67,18 +71,303 @@ void RestoreDrawing(TEHandle te, Rect *saved)
     (**te).viewRect = *saved;
 }
 
+#define kTagMask 0x0FFF
+#define HCH(i) ((*(**gHiddenTE).hText)[i])
+
+static void StyleForAttr(unsigned short attr, unsigned short link, TextStyle *ts)
+{
+    short kind = MD_KIND(attr);
+    short base = CurrentFontSize();
+
+    if ((attr & MD_CODE) || kind == MD_KIND_CODE || kind == MD_KIND_TABLE)
+        GetFNum("\pMonaco", &ts->tsFont);
+    else
+        GetFNum("\pTimes", &ts->tsFont);
+
+    ts->tsFace = normal;
+    if ((attr & MD_BOLD) || (kind >= 1 && kind <= 6))
+        ts->tsFace |= bold;
+    if (attr & MD_ITALIC)
+        ts->tsFace |= italic;
+    if (attr & MD_LINK)
+        ts->tsFace |= underline;
+    /* Nothing in a table: bold would make every character a pixel
+       wider and push the row out of line with the others. */
+    if (kind == MD_KIND_TABLE)
+        ts->tsFace = normal;
+
+    /* Headings 4 to 6 are bold at the size of the text around them. */
+    ts->tsSize = base;
+    if (kind >= 1 && kind <= 3)
+        ts->tsSize = base + (4 - kind) * 4;
+    else if (kind == MD_KIND_TABLE)
+        ts->tsSize = TableFontSize(base);
+    else if ((attr & MD_CODE) || kind == MD_KIND_CODE)
+        ts->tsSize = CodeFontSize(base);
+
+    ts->tsColor.red = (attr & MD_LINK) ? link : 0;
+    ts->tsColor.green = attr >> MD_TAG_SHIFT;
+    ts->tsColor.blue = (kind == MD_KIND_CODE) ? link : 0;
+    if (kind == MD_KIND_TABLE) {
+        /* In a table: how many spaces the markdown has after and before
+           a "|", which are not shown (or how many more "-" the one
+           shown in the rule under the header stands for). */
+        ts->tsColor.red = link & 0xFF;
+        ts->tsColor.blue = link >> 8;
+    }
+}
+
+static unsigned short AttrForStyle(const TextStyle *st, short monacoFont,
+                                   unsigned short *link)
+{
+    unsigned short attr = (unsigned short) ((st->tsColor.green & kTagMask) << MD_TAG_SHIFT);
+    short kind = MD_KIND(attr);
+
+    *link = 0;
+    if (kind == MD_KIND_CODE && st->tsColor.blue <= MAX_FENCES)
+        *link = (unsigned char) st->tsColor.blue;
+    if (kind == MD_KIND_TABLE) {
+        *link = (unsigned short) (((st->tsColor.blue & 0xFF) << 8) | (st->tsColor.red & 0xFF));
+        return attr;
+    }
+    if (st->tsFace & italic)
+        attr |= MD_ITALIC;
+    if (st->tsFace & underline) {
+        attr |= MD_LINK;
+        if (st->tsColor.red <= MAX_LINKS)
+            *link = (unsigned char) st->tsColor.red;
+    }
+    if (st->tsFont == monacoFont && kind != MD_KIND_CODE && kind != MD_KIND_TABLE)
+        attr |= MD_CODE;
+    if (st->tsFace & bold) {
+        attr |= MD_BOLD;
+        /* A heading made with the Style menu before it had a tag. Only
+           counts where it is at the start of a line (see MdEmit). */
+        if (kind == 0) {
+            short lvl;
+
+            for (lvl = 1; lvl <= 3; lvl++)
+                if (st->tsSize == CurrentFontSize() + (4 - lvl) * 4)
+                    attr |= lvl << MD_KIND_SHIFT;
+        }
+    }
+    return attr;
+}
+
+/* What kind of line (MD_KIND_...) a character in this style is part of. */
+short StyleLineKind(const TextStyle *st)
+{
+    return MD_KIND((st->tsColor.green & kTagMask) << MD_TAG_SHIFT);
+}
+
+/* The invisible part (see mdparse.h) of what the character at pos is. */
+static unsigned short TagAt(long pos)
+{
+    TextStyle st;
+    short lh, fa;
+
+    if (pos < 0 || pos >= (**gHiddenTE).teLength)
+        return 0;
+    TEGetStyle((short) pos, &st, &lh, &fa, gHiddenTE);
+    return (unsigned short) ((st.tsColor.green & kTagMask) << MD_TAG_SHIFT);
+}
+
+/* What kind of line (MD_KIND_...) starts at lineStart in gHiddenTE. */
+static short LineKindAt(TEHandle te, long lineStart)
+{
+    TextStyle st;
+    short lh, fa;
+
+    if (lineStart >= (**te).teLength || (*(**te).hText)[lineStart] == '\r')
+        return 0;
+    TEGetStyle((short) lineStart, &st, &lh, &fa, te);
+    return MD_KIND((st.tsColor.green & kTagMask) << MD_TAG_SHIFT);
+}
+
+/* Which code block (see gFenceText) the character at pos is in, if any. */
+static unsigned char CodeIdAt(long pos)
+{
+    TextStyle st;
+    short lh, fa;
+
+    if (pos >= (**gHiddenTE).teLength)
+        return 0;
+    TEGetStyle((short) pos, &st, &lh, &fa, gHiddenTE);
+    if (MD_KIND((st.tsColor.green & kTagMask) << MD_TAG_SHIFT) != MD_KIND_CODE ||
+        st.tsColor.blue > MAX_FENCES)
+        return 0;
+    return (unsigned char) st.tsColor.blue;
+}
+
+static void GetTables(MdTables *tab)
+{
+    tab->urls = (unsigned char *) gLinkURLs;
+    tab->linkCount = gLinkCount;
+    tab->maxLinks = MAX_LINKS;
+    tab->fences = (unsigned char *) gFenceText;
+    tab->fenceCount = gFenceCount;
+    tab->maxFences = MAX_FENCES;
+}
+
+static Boolean IsVerbatimKind(short kind)
+{
+    return kind == MD_KIND_CODE || kind == MD_KIND_TABLE || kind == MD_KIND_VERBATIM;
+}
+
+/*
+    The styles of te's text from start to end, as runs counted from
+    start. Read straight from TextEdit's own table of style runs (Inside
+    Macintosh V, TEStyleRec): asking TEGetStyle about every character
+    takes a Mac Plus several seconds for a few pages of text, and this is
+    done every time a typing run starts.
+*/
+static Handle CollectRuns(TEHandle te, long start, long end, long *nRuns)
+{
+    TEStyleHandle styleH = TEGetStyleHandle(te);
+    long count = (**styleH).nRuns;
+    Handle h = NewHandle((count + 1) * sizeof(MdRun));
+    long n = 0;
+    long k;
+    short monacoFont;
+    unsigned short lastAttr = 0;
+    unsigned short lastLink = 0;
+
+    GetFNum("\pMonaco", &monacoFont);
+
+    for (k = 0; k < count; k++) {
+        long runStart = (**styleH).runs[k].startChar;
+        long runEnd = (**styleH).runs[k + 1].startChar;
+        STElement *el;
+        TextStyle st;
+        unsigned short attr;
+        unsigned short link;
+        MdRun *r;
+
+        if (runStart < start)
+            runStart = start;
+        if (runEnd > end)
+            runEnd = end;
+        if (runStart >= runEnd)
+            continue;
+
+        el = &(*(**styleH).styleTab)[(**styleH).runs[k].styleIndex];
+        st.tsFont = el->stFont;
+        st.tsFace = el->stFace;
+        st.tsSize = el->stSize;
+        st.tsColor = el->stColor;
+        attr = AttrForStyle(&st, monacoFont, &link);
+        if (n > 0 && attr == lastAttr && link == lastLink)
+            continue;
+
+        r = &((MdRun *) *h)[n++];
+        r->start = runStart - start;
+        r->attr = attr;
+        r->link = link;
+        lastAttr = attr;
+        lastLink = link;
+    }
+
+    *nRuns = n;
+    return h;
+}
+
+/* Gives the text at offset in te, textLen long, the styles of the runs. */
+static void ApplyRuns(TEHandle te, long offset, Handle runsH, long nRuns, long textLen)
+{
+    long k;
+
+    for (k = 0; k < nRuns; k++) {
+        MdRun r = ((MdRun *) *runsH)[k];
+        long end = (k + 1 < nRuns) ? ((MdRun *) *runsH)[k + 1].start : textLen;
+        TextStyle ts;
+
+        if (r.attr == 0)
+            continue;
+        StyleForAttr(r.attr, r.link, &ts);
+        TESetSelect((short) (offset + r.start), (short) (offset + end), te);
+        TESetStyle(doFont + doFace + doSize + doColor, &ts, true, te);
+    }
+}
+
+/*
+    Runs MdParse over srcH, with as many runs as it turns out to need,
+    and gives back the text in a new handle. Links and code blocks found
+    are numbered after firstLink and firstFence. room is how much text
+    there may be at most: tables come out longer than they went in, and
+    TextEdit holds 32K. If there is no memory for the runs the text is
+    passed through as written, which loses nothing.
+*/
+#define kTextMax 32000
+
+static Handle ParseMarkdown(Handle srcH, long len, short options,
+                            short firstLink, short firstFence, long room,
+                            Handle *outH, long *outLen, long *nRuns)
+{
+    long maxRuns = 256;
+    long outCap = 2 * len + 2048;
+    Handle runsH;
+    MdTables tab;
+
+    if (outCap > room)
+        outCap = room;
+    if (outCap < len)
+        outCap = len;
+    *outH = NewHandle(outCap + 1);
+
+    for (;;) {
+        runsH = NewHandle(maxRuns * sizeof(MdRun));
+        if (runsH == NULL)
+            break;
+        gLinkCount = firstLink;
+        gFenceCount = firstFence;
+        GetTables(&tab);
+        HLock(srcH);
+        HLock(*outH);
+        HLock(runsH);
+        *outLen = MdParse(*srcH, len, options, **outH, outCap,
+                          (MdRun *) *runsH, maxRuns, nRuns, &tab);
+        HUnlock(srcH);
+        HUnlock(*outH);
+        HUnlock(runsH);
+        gLinkCount = tab.linkCount;
+        gFenceCount = tab.fenceCount;
+        if (*nRuns >= 0)
+            return runsH;
+        DisposeHandle(runsH);
+        maxRuns *= 2;
+    }
+
+    gLinkCount = firstLink;
+    gFenceCount = firstFence;
+    BlockMove(*srcH, **outH, len);
+    *outLen = len;
+    *nRuns = 0;
+    return NewHandle(0);
+}
+
+static void SetBaseStyle(TEHandle te)
+{
+    TextStyle ts;
+
+    GetFNum("\pTimes", &ts.tsFont);
+    ts.tsFace = normal;
+    ts.tsSize = CurrentFontSize();
+    ts.tsColor.red = ts.tsColor.green = ts.tsColor.blue = 0;
+    TESetStyle(doFont + doFace + doSize + doColor, &ts, true, te);
+}
+
+/*
+    Builds gHiddenTE from gTE's canonical markdown text. gTE's text is
+    not touched, and stays what is saved until something is changed in
+    Writer mode (gHiddenDirty).
+*/
 void BuildHiddenView(void)
 {
-    Handle srcH;
-    long len;
     Handle outH;
+    Handle runsH;
+    long len;
     long outLen;
-    long i;
-    static StyleOp ops[MAX_STYLE_OPS];
-    short opCount;
-    short fontNum;
-    TextStyle ts;
-    short k;
+    long nRuns;
     Rect savedViewRect;
 
     /* Parsing the whole document and applying one TESetStyle call per
@@ -89,218 +378,51 @@ void BuildHiddenView(void)
        incremental styling) is a much bigger, riskier change. */
     SetCursor(*GetCursor(watchCursor));
 
-    opCount = 0;
-    gLinkCount = 0;
-    srcH = (**gTE).hText;
     len = (**gTE).teLength;
-    outH = NewHandle(len + 1);
-    outLen = 0;
-
-    HLock(srcH);
-    HLock(outH);
-
-    i = 0;
-    while (i < len) {
-        if (i == 0 || (*srcH)[i - 1] == '\r') {
-            short level = 0;
-
-            while (level < 3 && i + level < len && (*srcH)[i + level] == '#')
-                level++;
-            if (level > 0 && i + level < len && (*srcH)[i + level] == ' ') {
-                long lineStart = i + level + 1;
-                long lineEnd = lineStart;
-                long outStart = outLen;
-
-                while (lineEnd < len && (*srcH)[lineEnd] != '\r') {
-                    (*outH)[outLen++] = (*srcH)[lineEnd];
-                    lineEnd++;
-                }
-                if (opCount < MAX_STYLE_OPS) {
-                    ops[opCount].start = (short) outStart;
-                    ops[opCount].end = (short) outLen;
-                    ops[opCount].kind = 'H';
-                    ops[opCount].level = level;
-                    opCount++;
-                }
-                i = lineEnd;
-                continue;
-            }
-        }
-
-        if (i + 1 < len && (*srcH)[i] == '*' && (*srcH)[i + 1] == '*') {
-            long j = i + 2;
-
-            while (j + 1 < len && !((*srcH)[j] == '*' && (*srcH)[j + 1] == '*'))
-                j++;
-            if (j + 1 < len) {
-                long outStart = outLen, m;
-
-                for (m = i + 2; m < j; m++)
-                    (*outH)[outLen++] = (*srcH)[m];
-                if (opCount < MAX_STYLE_OPS) {
-                    ops[opCount].start = (short) outStart;
-                    ops[opCount].end = (short) outLen;
-                    ops[opCount].kind = 'B';
-                    opCount++;
-                }
-                i = j + 2;
-                continue;
-            }
-        }
-        if ((*srcH)[i] == '*') {
-            long j = i + 1;
-
-            while (j < len && (*srcH)[j] != '*')
-                j++;
-            if (j < len) {
-                long outStart = outLen, m;
-
-                for (m = i + 1; m < j; m++)
-                    (*outH)[outLen++] = (*srcH)[m];
-                if (opCount < MAX_STYLE_OPS) {
-                    ops[opCount].start = (short) outStart;
-                    ops[opCount].end = (short) outLen;
-                    ops[opCount].kind = 'I';
-                    opCount++;
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-        if ((*srcH)[i] == '`') {
-            long j = i + 1;
-
-            while (j < len && (*srcH)[j] != '`')
-                j++;
-            if (j < len) {
-                long outStart = outLen, m;
-
-                for (m = i + 1; m < j; m++)
-                    (*outH)[outLen++] = (*srcH)[m];
-                if (opCount < MAX_STYLE_OPS) {
-                    ops[opCount].start = (short) outStart;
-                    ops[opCount].end = (short) outLen;
-                    ops[opCount].kind = 'C';
-                    opCount++;
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-        if ((*srcH)[i] == '[') {
-            long closeBracket = i + 1;
-
-            while (closeBracket < len && (*srcH)[closeBracket] != ']')
-                closeBracket++;
-            if (closeBracket < len && closeBracket + 1 < len && (*srcH)[closeBracket + 1] == '(') {
-                long closeParen = closeBracket + 2;
-
-                while (closeParen < len && (*srcH)[closeParen] != ')')
-                    closeParen++;
-                if (closeParen < len) {
-                    long outStart = outLen, m;
-                    Str255 url;
-                    long urlLen = closeParen - (closeBracket + 2);
-
-                    for (m = i + 1; m < closeBracket; m++)
-                        (*outH)[outLen++] = (*srcH)[m];
-                    if (urlLen > 255) urlLen = 255;
-                    url[0] = (unsigned char) urlLen;
-                    BlockMove(*srcH + closeBracket + 2, url + 1, urlLen);
-                    if (opCount < MAX_STYLE_OPS) {
-                        ops[opCount].start = (short) outStart;
-                        ops[opCount].end = (short) outLen;
-                        ops[opCount].kind = 'L';
-                        ops[opCount].linkID = AddLinkURL(url);
-                        opCount++;
-                    }
-                    i = closeParen + 1;
-                    continue;
-                }
-            }
-        }
-
-        (*outH)[outLen++] = (*srcH)[i];
-        i++;
-    }
-
-    HUnlock(srcH);
-    HUnlock(outH);
+    runsH = ParseMarkdown((**gTE).hText, len, MD_OPT_LINE_START, 0, 0, kTextMax,
+                          &outH, &outLen, &nRuns);
 
     SuppressDrawing(gHiddenTE, &savedViewRect);
 
     TESetSelect(0, 32767, gHiddenTE);
     TEDelete(gHiddenTE);
+    HLock(outH);
     TEInsert(*outH, outLen, gHiddenTE);
+    HUnlock(outH);
     DisposeHandle(outH);
 
-    GetFNum("\pTimes", &fontNum);
-    ts.tsFont = fontNum;
-    ts.tsFace = normal;
-    ts.tsSize = CurrentFontSize();
-    ts.tsColor.red = ts.tsColor.green = ts.tsColor.blue = 0;
     TESetSelect(0, 32767, gHiddenTE);
-    TESetStyle(doFont + doFace + doSize + doColor, &ts, true, gHiddenTE);
-
-    for (k = 0; k < opCount; k++) {
-        TextStyle opStyle;
-
-        TESetSelect(ops[k].start, ops[k].end, gHiddenTE);
-        switch (ops[k].kind) {
-            case 'B':
-                opStyle.tsFace = bold;
-                TESetStyle(doFace, &opStyle, true, gHiddenTE);
-                break;
-            case 'I':
-                opStyle.tsFace = italic;
-                TESetStyle(doFace, &opStyle, true, gHiddenTE);
-                break;
-            case 'C':
-                GetFNum("\pMonaco", &opStyle.tsFont);
-                TESetStyle(doFont, &opStyle, true, gHiddenTE);
-                break;
-            case 'L':
-                opStyle.tsFace = underline;
-                opStyle.tsColor.red = ops[k].linkID;
-                opStyle.tsColor.green = 0;
-                opStyle.tsColor.blue = 0;
-                TESetStyle(doFace + doColor, &opStyle, true, gHiddenTE);
-                break;
-            case 'H':
-                opStyle.tsFace = bold;
-                opStyle.tsSize = CurrentFontSize() + (4 - ops[k].level) * 4;
-                TESetStyle(doFace + doSize, &opStyle, true, gHiddenTE);
-                break;
-        }
-    }
+    SetBaseStyle(gHiddenTE);
+    ApplyRuns(gHiddenTE, 0, runsH, nRuns, outLen);
+    DisposeHandle(runsH);
 
     TESetSelect(0, 0, gHiddenTE);
 
     RestoreDrawing(gHiddenTE, &savedViewRect);
 
+    gHiddenDirty = false;
     InitCursor();
 }
 
 /*
-    Reverse direction: walks gHiddenTE's text + style runs and re-derives
-    markdown delimiters, rebuilding gTE's canonical text from scratch.
-    Headings are detected per-line (bold + a heading-sized run at the
-    line's start); everything else is inline bold/italic/Monaco-as-code.
-    Link underlines round-trip as "[text](url)" -- the url comes from
-    gLinkURLs, keyed by the run's tsColor.red (see AddLinkURL above).
+    Reverse direction: reads gHiddenTE's text and style runs and writes
+    gTE's canonical text again from them. Only when something was
+    changed in Writer mode: until then gTE still holds the text as it
+    was opened, and looking at a document never rewrites it.
 */
 void SyncHiddenToCanonical(void)
 {
     Handle srcH;
-    long len;
+    Handle runsH;
     Handle outH;
-    long outCap;
+    long len;
+    long nRuns;
     long outLen;
-    long lineStart;
-    short monacoFont;
     Rect savedViewRect;
-    long urlSpace;
-    short li;
+    MdTables tab;
+
+    if (!gHiddenDirty)
+        return;
 
     /* Same reasoning as the watch cursor in BuildHiddenView -- this is
        the reverse direction, called on save, mode switch, and (more
@@ -309,123 +431,19 @@ void SyncHiddenToCanonical(void)
        pause noticeably mid-typing too. */
     SetCursor(*GetCursor(watchCursor));
 
-    srcH = (**gHiddenTE).hText;
     len = (**gHiddenTE).teLength;
-    urlSpace = 0;
-    for (li = 1; li <= gLinkCount; li++)
-        urlSpace += gLinkURLs[li][0];
-    outCap = len * 2 + 64 + urlSpace;
-    outH = NewHandle(outCap);
-    outLen = 0;
+    runsH = CollectRuns(gHiddenTE, 0, len, &nRuns);
+    srcH = (**gHiddenTE).hText;
 
-    GetFNum("\pMonaco", &monacoFont);
-
+    GetTables(&tab);
     HLock(srcH);
+    HLock(runsH);
+    outLen = MdEmit(*srcH, len, (MdRun *) *runsH, nRuns, true, NULL, &tab);
+    outH = NewHandle(outLen);
     HLock(outH);
-
-    lineStart = 0;
-    while (lineStart <= len) {
-        long lineEnd = lineStart;
-        short headingLevel = 0;
-        Boolean isHeading = false;
-
-        while (lineEnd < len && (*srcH)[lineEnd] != '\r')
-            lineEnd++;
-
-        if (lineEnd > lineStart) {
-            TextStyle firstStyle;
-            short dummyLH, dummyFA;
-
-            TEGetStyle((short) lineStart, &firstStyle, &dummyLH, &dummyFA, gHiddenTE);
-            if (firstStyle.tsFace & bold) {
-                short lvl;
-
-                for (lvl = 1; lvl <= 3; lvl++) {
-                    if (firstStyle.tsSize == CurrentFontSize() + (4 - lvl) * 4) {
-                        headingLevel = lvl;
-                        isHeading = true;
-                        break;
-                    }
-                }
-            }
-        }
-
-        if (isHeading) {
-            short k;
-
-            for (k = 0; k < headingLevel; k++)
-                (*outH)[outLen++] = '#';
-            (*outH)[outLen++] = ' ';
-            BlockMove(*srcH + lineStart, *outH + outLen, lineEnd - lineStart);
-            outLen += (lineEnd - lineStart);
-        } else {
-            long i = lineStart;
-            Boolean inBold = false, inItalic = false, inCode = false, inLink = false;
-            Str255 curLinkURL;
-
-            while (i <= lineEnd) {
-                Boolean wantBold = false, wantItalic = false, wantCode = false, wantLink = false;
-                short linkID = 0;
-
-                if (i < lineEnd) {
-                    TextStyle st;
-                    short dlh, dfa;
-
-                    TEGetStyle((short) i, &st, &dlh, &dfa, gHiddenTE);
-                    wantBold = (st.tsFace & bold) != 0;
-                    wantItalic = (st.tsFace & italic) != 0;
-                    wantCode = (st.tsFont == monacoFont);
-                    wantLink = (st.tsFace & underline) != 0;
-                    linkID = st.tsColor.red;
-                }
-
-                /* Close innermost-first: code, italic, bold, then link
-                   (link is the outermost wrapper, [bold link](url)). */
-                if (inCode && !wantCode) { (*outH)[outLen++] = '`'; inCode = false; }
-                if (inItalic && !wantItalic) { (*outH)[outLen++] = '*'; inItalic = false; }
-                if (inBold && !wantBold) {
-                    (*outH)[outLen++] = '*';
-                    (*outH)[outLen++] = '*';
-                    inBold = false;
-                }
-                if (inLink && !wantLink) {
-                    (*outH)[outLen++] = ']';
-                    (*outH)[outLen++] = '(';
-                    BlockMove(curLinkURL + 1, *outH + outLen, curLinkURL[0]);
-                    outLen += curLinkURL[0];
-                    (*outH)[outLen++] = ')';
-                    inLink = false;
-                }
-
-                if (!inLink && wantLink) {
-                    (*outH)[outLen++] = '[';
-                    inLink = true;
-                    if (linkID >= 1 && linkID <= gLinkCount)
-                        BlockMove(gLinkURLs[linkID], curLinkURL, gLinkURLs[linkID][0] + 1);
-                    else
-                        curLinkURL[0] = 0;
-                }
-                if (!inBold && wantBold) {
-                    (*outH)[outLen++] = '*';
-                    (*outH)[outLen++] = '*';
-                    inBold = true;
-                }
-                if (!inItalic && wantItalic) { (*outH)[outLen++] = '*'; inItalic = true; }
-                if (!inCode && wantCode) { (*outH)[outLen++] = '`'; inCode = true; }
-
-                if (i < lineEnd)
-                    (*outH)[outLen++] = (*srcH)[i];
-                i++;
-            }
-        }
-
-        if (lineEnd < len)
-            (*outH)[outLen++] = '\r';
-        lineStart = lineEnd + 1;
-    }
-
+    MdEmit(*srcH, len, (MdRun *) *runsH, nRuns, true, *outH, &tab);
     HUnlock(srcH);
-    HUnlock(outH);
+    DisposeHandle(runsH);
 
     SuppressDrawing(gTE, &savedViewRect);
 
@@ -438,6 +456,7 @@ void SyncHiddenToCanonical(void)
 
     RestoreDrawing(gTE, &savedViewRect);
 
+    gHiddenDirty = false;
     InitCursor();
 }
 
@@ -451,18 +470,13 @@ void SyncHiddenToCanonical(void)
 
     Styling still survives a copy within Writer mode, just not via the
     clipboard's own (unavailable) style support: copying a Writer-mode
-    selection encodes its styled runs as markdown text (the same
-    inline bold/italic/code/link delimiters SyncHiddenToCanonical
-    already produces for the whole document, just scoped to a range
-    instead of per-line -- so headings specifically aren't
-    re-derived, since they're a line-level construct that doesn't
-    make sense for an arbitrary sub-range), and pasting back into
-    Writer mode parses that text for the same delimiters and applies
-    the corresponding styles (mirroring BuildHiddenView's inline
-    parsing, again without heading handling). Plain text round-trips
-    unchanged either way, including to/from other apps -- a paste
-    that happens to contain a literal "*" or "`" from some other
-    source will get (mis)interpreted as markdown, an accepted
+    selection writes it as markdown text (what SyncHiddenToCanonical
+    writes for the whole document, except that a heading is not written
+    as one, since a selection need not be whole lines), and pasting
+    back into Writer mode reads that text as markdown and applies the
+    styles. Plain text round-trips unchanged either way, including
+    to/from other apps -- a paste that happens to contain a "*" or "`"
+    pair from some other source will be read as markdown, an accepted
     trade-off for getting styled copy/paste working at all. Markdown
     mode's copy/paste is untouched -- the selection is already raw
     markdown text, no encoding/decoding needed.
@@ -470,86 +484,25 @@ void SyncHiddenToCanonical(void)
 Handle EncodeSelectionAsMarkdown(short start, short end, TEHandle te)
 {
     Handle srcH;
+    Handle runsH;
     Handle outH;
-    long outCap;
+    long nRuns;
     long outLen;
-    long urlSpace;
-    short li;
-    short monacoFont;
-    long i;
-    Boolean inBold = false, inItalic = false, inCode = false, inLink = false;
-    Str255 curLinkURL;
+    MdTables tab;
 
+    runsH = CollectRuns(te, start, end, &nRuns);
     srcH = (**te).hText;
-    urlSpace = 0;
-    for (li = 1; li <= gLinkCount; li++)
-        urlSpace += gLinkURLs[li][0];
-    outCap = (long) (end - start) * 2 + 64 + urlSpace;
-    outH = NewHandle(outCap);
-    outLen = 0;
 
-    GetFNum("\pMonaco", &monacoFont);
-
+    GetTables(&tab);
     HLock(srcH);
+    HLock(runsH);
+    outLen = MdEmit(*srcH + start, end - start, (MdRun *) *runsH, nRuns, false, NULL, &tab);
+    outH = NewHandle(outLen);
     HLock(outH);
-
-    i = start;
-    while (i <= end) {
-        Boolean wantBold = false, wantItalic = false, wantCode = false, wantLink = false;
-        short linkID = 0;
-
-        if (i < end) {
-            TextStyle st;
-            short dlh, dfa;
-
-            TEGetStyle((short) i, &st, &dlh, &dfa, te);
-            wantBold = (st.tsFace & bold) != 0;
-            wantItalic = (st.tsFace & italic) != 0;
-            wantCode = (st.tsFont == monacoFont);
-            wantLink = (st.tsFace & underline) != 0;
-            linkID = st.tsColor.red;
-        }
-
-        if (inCode && !wantCode) { (*outH)[outLen++] = '`'; inCode = false; }
-        if (inItalic && !wantItalic) { (*outH)[outLen++] = '*'; inItalic = false; }
-        if (inBold && !wantBold) {
-            (*outH)[outLen++] = '*';
-            (*outH)[outLen++] = '*';
-            inBold = false;
-        }
-        if (inLink && !wantLink) {
-            (*outH)[outLen++] = ']';
-            (*outH)[outLen++] = '(';
-            BlockMove(curLinkURL + 1, *outH + outLen, curLinkURL[0]);
-            outLen += curLinkURL[0];
-            (*outH)[outLen++] = ')';
-            inLink = false;
-        }
-
-        if (!inLink && wantLink) {
-            (*outH)[outLen++] = '[';
-            inLink = true;
-            if (linkID >= 1 && linkID <= gLinkCount)
-                BlockMove(gLinkURLs[linkID], curLinkURL, gLinkURLs[linkID][0] + 1);
-            else
-                curLinkURL[0] = 0;
-        }
-        if (!inBold && wantBold) {
-            (*outH)[outLen++] = '*';
-            (*outH)[outLen++] = '*';
-            inBold = true;
-        }
-        if (!inItalic && wantItalic) { (*outH)[outLen++] = '*'; inItalic = true; }
-        if (!inCode && wantCode) { (*outH)[outLen++] = '`'; inCode = true; }
-
-        if (i < end)
-            (*outH)[outLen++] = (*srcH)[i];
-        i++;
-    }
-
-    HUnlock(srcH);
+    MdEmit(*srcH + start, end - start, (MdRun *) *runsH, nRuns, false, *outH, &tab);
     HUnlock(outH);
-    SetHandleSize(outH, outLen);
+    HUnlock(srcH);
+    DisposeHandle(runsH);
 
     return outH;
 }
@@ -557,165 +510,49 @@ Handle EncodeSelectionAsMarkdown(short start, short end, TEHandle te)
 void InsertMarkdownAsStyled(Handle srcH, long srcLen, TEHandle te)
 {
     Handle outH;
+    Handle runsH;
     long outLen;
-    long i;
-    static StyleOp ops[MAX_STYLE_OPS];
-    short opCount = 0;
+    long nRuns;
     short insertStart;
-    short k;
-    TextStyle baseStyle;
-    short fontNum;
-
-    outH = NewHandle(srcLen + 1);
-    outLen = 0;
-
-    HLock(srcH);
-    HLock(outH);
-
-    i = 0;
-    while (i < srcLen) {
-        if (i + 1 < srcLen && (*srcH)[i] == '*' && (*srcH)[i + 1] == '*') {
-            long j = i + 2;
-
-            while (j + 1 < srcLen && !((*srcH)[j] == '*' && (*srcH)[j + 1] == '*'))
-                j++;
-            if (j + 1 < srcLen) {
-                long outStart = outLen, m;
-
-                for (m = i + 2; m < j; m++)
-                    (*outH)[outLen++] = (*srcH)[m];
-                if (opCount < MAX_STYLE_OPS) {
-                    ops[opCount].start = (short) outStart;
-                    ops[opCount].end = (short) outLen;
-                    ops[opCount].kind = 'B';
-                    opCount++;
-                }
-                i = j + 2;
-                continue;
-            }
-        }
-        if ((*srcH)[i] == '*') {
-            long j = i + 1;
-
-            while (j < srcLen && (*srcH)[j] != '*')
-                j++;
-            if (j < srcLen) {
-                long outStart = outLen, m;
-
-                for (m = i + 1; m < j; m++)
-                    (*outH)[outLen++] = (*srcH)[m];
-                if (opCount < MAX_STYLE_OPS) {
-                    ops[opCount].start = (short) outStart;
-                    ops[opCount].end = (short) outLen;
-                    ops[opCount].kind = 'I';
-                    opCount++;
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-        if ((*srcH)[i] == '`') {
-            long j = i + 1;
-
-            while (j < srcLen && (*srcH)[j] != '`')
-                j++;
-            if (j < srcLen) {
-                long outStart = outLen, m;
-
-                for (m = i + 1; m < j; m++)
-                    (*outH)[outLen++] = (*srcH)[m];
-                if (opCount < MAX_STYLE_OPS) {
-                    ops[opCount].start = (short) outStart;
-                    ops[opCount].end = (short) outLen;
-                    ops[opCount].kind = 'C';
-                    opCount++;
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-        if ((*srcH)[i] == '[') {
-            long closeBracket = i + 1;
-
-            while (closeBracket < srcLen && (*srcH)[closeBracket] != ']')
-                closeBracket++;
-            if (closeBracket < srcLen && closeBracket + 1 < srcLen && (*srcH)[closeBracket + 1] == '(') {
-                long closeParen = closeBracket + 2;
-
-                while (closeParen < srcLen && (*srcH)[closeParen] != ')')
-                    closeParen++;
-                if (closeParen < srcLen) {
-                    long outStart = outLen, m;
-                    Str255 url;
-                    long urlLen = closeParen - (closeBracket + 2);
-
-                    for (m = i + 1; m < closeBracket; m++)
-                        (*outH)[outLen++] = (*srcH)[m];
-                    if (urlLen > 255) urlLen = 255;
-                    url[0] = (unsigned char) urlLen;
-                    BlockMove(*srcH + closeBracket + 2, url + 1, urlLen);
-                    if (opCount < MAX_STYLE_OPS) {
-                        ops[opCount].start = (short) outStart;
-                        ops[opCount].end = (short) outLen;
-                        ops[opCount].kind = 'L';
-                        ops[opCount].linkID = AddLinkURL(url);
-                        opCount++;
-                    }
-                    i = closeParen + 1;
-                    continue;
-                }
-            }
-        }
-
-        (*outH)[outLen++] = (*srcH)[i];
-        i++;
-    }
-
-    HUnlock(srcH);
-    HUnlock(outH);
+    long lineStart;
+    short kind;
 
     insertStart = (**te).selStart;
+    lineStart = insertStart;
+    while (lineStart > 0 && (*(**te).hText)[lineStart - 1] != '\r')
+        lineStart--;
+    kind = LineKindAt(te, lineStart);
+
+    if (IsVerbatimKind(kind)) {
+        /* Into a code block or a table: as it is, in that line's style. */
+        MdRun r;
+
+        r.start = 0;
+        r.attr = (unsigned short) (kind << MD_KIND_SHIFT);
+        r.link = CodeIdAt(lineStart);
+        outH = NewHandle(srcLen + 1);
+        BlockMove(*srcH, *outH, srcLen);
+        outLen = srcLen;
+        PtrToHand((Ptr) &r, &runsH, sizeof(MdRun));
+        nRuns = 1;
+    } else
+        runsH = ParseMarkdown(srcH, srcLen, (lineStart == insertStart) ? MD_OPT_LINE_START : 0,
+                              gLinkCount, gFenceCount, kTextMax - (**te).teLength,
+                              &outH, &outLen, &nRuns);
+
+    HLock(outH);
     TEInsert(*outH, outLen, te);
+    HUnlock(outH);
     DisposeHandle(outH);
 
     /* TEInsert's new text inherits whatever style was at the
        insertion point -- normalize the whole pasted range to plain
-       before applying the specific ops parsed above, the same order
+       before applying the styles parsed above, the same order
        BuildHiddenView uses for the same reason. */
-    GetFNum("\pTimes", &fontNum);
-    baseStyle.tsFont = fontNum;
-    baseStyle.tsFace = normal;
-    baseStyle.tsSize = CurrentFontSize();
-    baseStyle.tsColor.red = baseStyle.tsColor.green = baseStyle.tsColor.blue = 0;
     TESetSelect(insertStart, (short) (insertStart + outLen), te);
-    TESetStyle(doFont + doFace + doSize + doColor, &baseStyle, true, te);
-
-    for (k = 0; k < opCount; k++) {
-        TextStyle opStyle;
-
-        TESetSelect((short) (insertStart + ops[k].start), (short) (insertStart + ops[k].end), te);
-        switch (ops[k].kind) {
-            case 'B':
-                opStyle.tsFace = bold;
-                TESetStyle(doFace, &opStyle, true, te);
-                break;
-            case 'I':
-                opStyle.tsFace = italic;
-                TESetStyle(doFace, &opStyle, true, te);
-                break;
-            case 'C':
-                GetFNum("\pMonaco", &opStyle.tsFont);
-                TESetStyle(doFont, &opStyle, true, te);
-                break;
-            case 'L':
-                opStyle.tsFace = underline;
-                opStyle.tsColor.red = ops[k].linkID;
-                opStyle.tsColor.green = 0;
-                opStyle.tsColor.blue = 0;
-                TESetStyle(doFace + doColor, &opStyle, true, te);
-                break;
-        }
-    }
+    SetBaseStyle(te);
+    ApplyRuns(te, insertStart, runsH, nRuns, outLen);
+    DisposeHandle(runsH);
 
     TESetSelect((short) (insertStart + outLen), (short) (insertStart + outLen), te);
 }
@@ -970,8 +807,16 @@ void ToggleCode(void)
     GetFNum("\pTimes", &timesFont);
 
     TEGetStyle((**gHiddenTE).selStart, &ts, &lh, &fa, gHiddenTE);
-    ts.tsFont = (ts.tsFont == monacoFont) ? timesFont : monacoFont;
-    TESetStyle(doFont, &ts, true, gHiddenTE);
+    if (IsVerbatimKind(StyleLineKind(&ts)))
+        return;
+    if (ts.tsFont == monacoFont) {
+        ts.tsFont = timesFont;
+        ts.tsSize = CurrentFontSize();
+    } else {
+        ts.tsFont = monacoFont;
+        ts.tsSize = CodeFontSize(CurrentFontSize());
+    }
+    TESetStyle(doFont + doSize, &ts, true, gHiddenTE);
 }
 
 void ToggleHeadingHidden(short level)
@@ -1004,11 +849,14 @@ void ToggleHeadingHidden(short level)
     if (isThisLevel) {
         ts.tsFace = normal;
         ts.tsSize = CurrentFontSize();
+        ts.tsColor.green = 0;
     } else {
         ts.tsFace = bold;
         ts.tsSize = CurrentFontSize() + (4 - level) * 4;
+        ts.tsColor.green = (level << MD_KIND_SHIFT) >> MD_TAG_SHIFT;
     }
-    TESetStyle(doFace + doSize, &ts, true, gHiddenTE);
+    ts.tsColor.red = ts.tsColor.blue = 0;
+    TESetStyle(doFace + doSize + doColor, &ts, true, gHiddenTE);
 }
 
 /*
@@ -1026,8 +874,819 @@ static void SetTypingStyleNormal(short pos)
     ts.tsFont = fontNum;
     ts.tsFace = normal;
     ts.tsSize = CurrentFontSize();
+    ts.tsColor.red = ts.tsColor.green = ts.tsColor.blue = 0;
     TESetSelect(pos, pos, gHiddenTE);
-    TESetStyle(doFont + doFace + doSize, &ts, true, gHiddenTE);
+    TESetStyle(doFont + doFace + doSize + doColor, &ts, true, gHiddenTE);
+}
+
+/* Gives start..end (or, if they are the same, what is typed next) the
+   style that goes with attr. */
+static void SetAttrStyle(long start, long end, unsigned short attr, unsigned short link)
+{
+    TextStyle ts;
+
+    StyleForAttr(attr, link, &ts);
+    TESetSelect((short) start, (short) end, gHiddenTE);
+    TESetStyle(doFont + doFace + doSize + doColor, &ts, true, gHiddenTE);
+}
+
+/* How many characters of markdown one character of a run stands for:
+   none if it is MD_PAD, and the spaces not shown next to a "|" count. */
+static long RunWeight(const MdRun *r)
+{
+    if (r->attr & MD_JOIN)  /* of the rule under a table's header */
+        return (r->attr & MD_PAD) ? 1 : 1 + r->link;
+    if (MD_KIND(r->attr) == MD_KIND_TABLE)
+        return ((r->attr & MD_PAD) ? 0 : 1) + (r->link & 0xFF) + (r->link >> 8);
+    return (r->attr & MD_PAD) ? 0 : 1;
+}
+
+/* How many characters of markdown the text before upto stands for. */
+static long RealCount(Handle runsH, long nRuns, long upto)
+{
+    long n = 0;
+    long k;
+
+    for (k = 0; k < nRuns; k++) {
+        MdRun r = ((MdRun *) *runsH)[k];
+        long end = (k + 1 < nRuns) ? ((MdRun *) *runsH)[k + 1].start : upto;
+
+        if (r.start >= upto)
+            break;
+        if (end > upto)
+            end = upto;
+        n += (end - r.start) * RunWeight(&r);
+    }
+    return n;
+}
+
+/*
+    The other way: where in text (len long, with these runs) count
+    characters of the markdown have gone by. Of the places that is true
+    of, the first one, but not on the line above or below a table, and
+    in a cell of a table after the space at its start.
+*/
+static long RealToPos(Handle textH, long offset, long len, Handle runsH, long nRuns, long count)
+{
+    long k = 0;
+    long n = 0;
+    long i, j;
+    Boolean sawCR = false;
+
+    for (i = 0; i < len; i++) {
+        while (k + 1 < nRuns && ((MdRun *) *runsH)[k + 1].start <= i)
+            k++;
+        if (n >= count)
+            break;
+        if (nRuns == 0)
+            n++;
+        else {
+            MdRun r = ((MdRun *) *runsH)[k];
+
+            n += RunWeight(&r);
+        }
+    }
+    if (i >= len || nRuns == 0)
+        return i;
+
+    for (j = i; j < len; j++) {
+        while (k + 1 < nRuns && ((MdRun *) *runsH)[k + 1].start <= j)
+            k++;
+        if (!(((MdRun *) *runsH)[k].attr & MD_PAD))
+            break;
+        if ((*textH)[offset + j] == '\r') {
+            if (j == i)
+                return i;
+            sawCR = true;
+        }
+    }
+    if (sawCR)
+        return j;
+    if (j > i && i > 0 && (*textH)[offset + i - 1] == '|' && (*textH)[offset + i] == ' ')
+        i++;
+    return i;
+}
+
+/* A line of a table, or what is left of one: even if it is empty. */
+static Boolean IsTableLineAt(long lineStart)
+{
+    return lineStart < (**gHiddenTE).teLength &&
+           MD_KIND(TagAt(lineStart)) == MD_KIND_TABLE;
+}
+
+/*
+    Return was typed in a table whose markdown is md, at offset count of
+    it: a new empty row is put in after the row it was typed in (after
+    the rule under it, if it is the header, which gets one if it had
+    none) and the caret goes to its first cell. Returns where the caret
+    is to be.
+*/
+static long TableReturn(Handle md, long *mdLen, long count)
+{
+    long len = *mdLen;
+    long ls = count, le = count;
+    long at, ns, ne, t, i;
+    short pipes = 0, n, k;
+    Boolean lead, tail = false, makeRule = false;
+    char buf[160];
+    long bufLen = 0, rowLen;
+
+    while (ls > 0 && (*md)[ls - 1] != '\r')
+        ls--;
+    while (le < len && (*md)[le] != '\r')
+        le++;
+
+    if (le == ls) {
+        buf[bufLen++] = '\r';
+        at = ls;
+        count = ls + 1;
+    } else {
+        t = ls;
+        while (t < le && (*md)[t] == ' ')
+            t++;
+        lead = ((*md)[t] == '|');
+        for (i = ls; i < le; i++) {
+            char c = (*md)[i];
+
+            if (c == '\\' && i + 1 < le) {
+                i++;
+                tail = false;
+            } else if (c == '|') {
+                pipes++;
+                tail = true;
+            } else if (c != ' ')
+                tail = false;
+        }
+        n = pipes + 1 - (lead ? 1 : 0) - (tail ? 1 : 0);
+        if (n < 1) n = 1;
+        if (n > 16) n = 16;
+
+        at = le;
+        if (ls == 0 && !MdIsDelimRow(*md + ls, le - ls)) {
+            ns = ne = le + 1;
+            while (ne < len && (*md)[ne] != '\r')
+                ne++;
+            if (le < len && MdIsDelimRow(*md + ns, ne - ns))
+                at = ne;
+            else
+                makeRule = true;
+        }
+        if (makeRule) {
+            buf[bufLen++] = '\r';
+            buf[bufLen++] = '|';
+            for (k = 0; k < n; k++) {
+                BlockMove("---|", buf + bufLen, 4);
+                bufLen += 4;
+            }
+        }
+        buf[bufLen++] = '\r';
+        rowLen = 1 + 3L * n;
+        buf[bufLen++] = '|';
+        for (k = 0; k < n; k++) {
+            BlockMove("  |", buf + bufLen, 3);
+            bufLen += 3;
+        }
+        count = at + bufLen - rowLen + 2;
+    }
+
+    SetHandleSize(md, len + bufLen + 1);
+    BlockMove(*md + at, *md + at + bufLen, len - at);
+    BlockMove(buf, *md + at, bufLen);
+    *mdLen = len + bufLen;
+    return count;
+}
+
+/*
+    A table is shown with its columns lined up and a line above and
+    below it (see MD_PAD), none of which is in the markdown. After a row
+    has been typed or changed that no longer fits: this writes the table
+    that the line at pos is part of as markdown and reads it in again.
+    The caret stays with the text it was in.
+*/
+static void RealignTable(long pos, Boolean returnTyped)
+{
+    long len = (**gHiddenTE).teLength;
+    long caret = (**gHiddenTE).selEnd;
+    long blockStart = pos;
+    long blockEnd;
+    long count = -1;
+    long nRuns, outLen, mdLen;
+    Handle runsH, md, outH;
+    MdTables tab;
+
+    while (blockStart > 0 && HCH(blockStart - 1) != '\r')
+        blockStart--;
+    while (blockStart > 0) {
+        long prev = blockStart - 1;
+
+        while (prev > 0 && HCH(prev - 1) != '\r')
+            prev--;
+        if (!IsTableLineAt(prev))
+            break;
+        blockStart = prev;
+    }
+    blockEnd = pos;
+    for (;;) {
+        while (blockEnd < len && HCH(blockEnd) != '\r')
+            blockEnd++;
+        if (blockEnd >= len)
+            break;
+        if (!IsTableLineAt(blockEnd + 1)) {
+            /* with the end of its last line, if that is the table's */
+            if (MD_KIND(TagAt(blockEnd)) == MD_KIND_TABLE)
+                blockEnd++;
+            break;
+        }
+        blockEnd++;
+    }
+
+    runsH = CollectRuns(gHiddenTE, blockStart, blockEnd, &nRuns);
+    if (caret >= blockStart && caret <= blockEnd)
+        count = RealCount(runsH, nRuns, caret - blockStart);
+
+    GetTables(&tab);
+    HLock((**gHiddenTE).hText);
+    HLock(runsH);
+    mdLen = MdEmit(*(**gHiddenTE).hText + blockStart, blockEnd - blockStart,
+                   (MdRun *) *runsH, nRuns, true, NULL, &tab);
+    md = NewHandle(mdLen + 1);
+    MdEmit(*(**gHiddenTE).hText + blockStart, blockEnd - blockStart,
+           (MdRun *) *runsH, nRuns, true, *md, &tab);
+    HUnlock((**gHiddenTE).hText);
+    DisposeHandle(runsH);
+    if (returnTyped && count >= 0)
+        count = TableReturn(md, &mdLen, count);
+
+    TESetSelect((short) blockStart, (short) blockEnd, gHiddenTE);
+    TEDelete(gHiddenTE);
+    runsH = ParseMarkdown(md, mdLen, MD_OPT_LINE_START, gLinkCount, gFenceCount,
+                          kTextMax - (**gHiddenTE).teLength, &outH, &outLen, &nRuns);
+    DisposeHandle(md);
+    HLock(outH);
+    TEInsert(*outH, outLen, gHiddenTE);
+    HUnlock(outH);
+    DisposeHandle(outH);
+    TESetSelect((short) blockStart, (short) (blockStart + outLen), gHiddenTE);
+    SetBaseStyle(gHiddenTE);
+    ApplyRuns(gHiddenTE, blockStart, runsH, nRuns, outLen);
+
+    if (count >= 0)
+        caret = blockStart + RealToPos((**gHiddenTE).hText, blockStart, outLen,
+                                       runsH, nRuns, count);
+    else if (caret > blockEnd)
+        caret += outLen - (blockEnd - blockStart);
+    DisposeHandle(runsH);
+    TESetSelect((short) caret, (short) caret, gHiddenTE);
+}
+
+/*
+    Writes the Writer view again from the markdown: lines tables up,
+    gives list items the bullet that goes with how deep they are, and so
+    on. The caret stays with the text it was in.
+*/
+void RerenderWriterView(void)
+{
+    long len = (**gHiddenTE).teLength;
+    long nRuns, count, caret;
+    Handle runsH;
+
+    runsH = CollectRuns(gHiddenTE, 0, len, &nRuns);
+    count = RealCount(runsH, nRuns, (**gHiddenTE).selEnd);
+    DisposeHandle(runsH);
+
+    SyncHiddenToCanonical();
+    BuildHiddenView();
+
+    len = (**gHiddenTE).teLength;
+    runsH = CollectRuns(gHiddenTE, 0, len, &nRuns);
+    caret = RealToPos((**gHiddenTE).hText, 0, len, runsH, nRuns, count);
+    DisposeHandle(runsH);
+    TESetSelect((short) caret, (short) caret, gHiddenTE);
+    InvalidateHeightCache();
+}
+
+/* The line above or below a table: all of it put in to be shown. */
+static Boolean IsBorderLine(long lineStart)
+{
+    long len = (**gHiddenTE).teLength;
+    long i = lineStart;
+
+    if (lineStart >= len || HCH(lineStart) == '\r')
+        return false;
+    while (i < len && HCH(i) != '\r' && (TagAt(i) & MD_PAD))
+        i++;
+    return i >= len || HCH(i) == '\r';
+}
+
+/*
+    The line above and below a table is not text: typing into it would
+    put what is typed in a row of the table, or nowhere. Return is let
+    through, which makes a new line before or after the table.
+*/
+Boolean WriterKeyAllowed(char key)
+{
+    long caret = (**gHiddenTE).selStart;
+    long lineStart = caret;
+
+    if (caret != (**gHiddenTE).selEnd || key == '\r')
+        return true;
+    while (lineStart > 0 && HCH(lineStart - 1) != '\r')
+        lineStart--;
+    if (IsBorderLine(lineStart))
+        return false;
+    if (key == 8 && caret > 0 && HCH(caret - 1) == '\r' && (TagAt(caret - 1) & MD_PAD))
+        return false;
+    return true;
+}
+
+/* ---- List items ---- */
+
+typedef struct {
+    long end;           /* end of the line */
+    short indent;       /* spaces before the marker */
+    short markLen;      /* the marker and the space after it */
+    unsigned short mark;    /* MD_MARK bits of a bullet, 0 for a number */
+    long num;
+} ItemInfo;
+
+static long PrevLineStart(long lineStart)
+{
+    long p = lineStart - 1;
+
+    if (lineStart <= 0)
+        return -1;
+    while (p > 0 && HCH(p - 1) != '\r')
+        p--;
+    return p;
+}
+
+static Boolean ItemAt(long lineStart, ItemInfo *it)
+{
+    long len = (**gHiddenTE).teLength;
+    long q = lineStart;
+    long d;
+
+    it->end = lineStart;
+    while (it->end < len && HCH(it->end) != '\r')
+        it->end++;
+    while (q < it->end && HCH(q) == ' ')
+        q++;
+    it->indent = (short) (q - lineStart);
+    it->mark = 0;
+    it->num = 0;
+    if (it->indent > 32 || q >= it->end || IsVerbatimKind(LineKindAt(gHiddenTE, lineStart)))
+        return false;
+
+    if (MdIsBullet(HCH(q)) && q + 1 < it->end && HCH(q + 1) == ' ') {
+        it->mark = TagAt(q) & MD_MARK_MASK;
+        it->markLen = 2;
+        return it->mark != 0;
+    }
+    d = q;
+    while (d < it->end && d - q < 4 && HCH(d) >= '0' && HCH(d) <= '9') {
+        it->num = it->num * 10 + (HCH(d) - '0');
+        d++;
+    }
+    if (d > q && d + 1 < it->end && HCH(d) == '.' && HCH(d + 1) == ' ') {
+        it->markLen = (short) (d - q + 2);
+        return true;
+    }
+    return false;
+}
+
+/* How deep the item at lineStart is: the same answer as mdparse.c's
+   ListLevel gives when it reads the saved file. */
+static short ItemLevel(long lineStart, short indent)
+{
+    short level = 0;
+    long p = lineStart;
+    ItemInfo it;
+
+    while (indent > 0 && (p = PrevLineStart(p)) >= 0) {
+        if (ItemAt(p, &it)) {
+            if (it.indent < indent) {
+                level++;
+                indent = it.indent;
+            }
+        } else if (it.end > p && HCH(p) != ' ')
+            break;
+    }
+    return level;
+}
+
+/* Gives the item at lineStart the bullet for its level. */
+static void FixBullet(long lineStart)
+{
+    ItemInfo it;
+    char want;
+    long q;
+
+    if (!ItemAt(lineStart, &it) || it.mark == 0)
+        return;
+    q = lineStart + it.indent;
+    want = MdBulletForLevel(ItemLevel(lineStart, it.indent));
+    if (HCH(q) == want)
+        return;
+    TESetSelect((short) q, (short) (q + 1), gHiddenTE);
+    TEDelete(gHiddenTE);
+    TEInsert(&want, 1, gHiddenTE);
+    SetAttrStyle(q, q + 1, it.mark, 0);
+}
+
+Boolean CaretInListItem(void)
+{
+    long lineStart = (**gHiddenTE).selStart;
+    ItemInfo it;
+
+    while (lineStart > 0 && HCH(lineStart - 1) != '\r')
+        lineStart--;
+    return ItemAt(lineStart, &it);
+}
+
+/*
+    Tab and Shift-Tab in a list item: one level in or out, for every
+    item the selection touches. An item goes in as far as the text of
+    the item above it starts (two spaces under a bullet, three under
+    "1. "), which is what makes it that item's child in markdown, and
+    no deeper than one level below the item above it.
+*/
+void ShiftListItems(Boolean outdent)
+{
+    long selStart = (**gHiddenTE).selStart;
+    long selEnd = (**gHiddenTE).selEnd;
+    long first = selStart;
+    long line, p;
+    ItemInfo it, a;
+    short target, delta;
+    short guard;
+    Boolean restart = false;
+
+    while (first > 0 && HCH(first - 1) != '\r')
+        first--;
+    if (!ItemAt(first, &it))
+        return;
+
+    if (outdent) {
+        if (it.indent == 0)
+            return;
+        target = 0;
+        p = first;
+        while ((p = PrevLineStart(p)) >= 0) {
+            if (ItemAt(p, &a)) {
+                if (a.indent < it.indent) {
+                    target = a.indent;
+                    break;
+                }
+            } else if (a.end > p && HCH(p) != ' ')
+                break;
+        }
+    } else {
+        p = PrevLineStart(first);
+        if (p < 0 || !ItemAt(p, &a) || it.indent > a.indent)
+            return;
+        if (it.indent == a.indent) {
+            target = a.indent + a.markLen;
+            restart = true;
+        } else {
+            /* next to the nearest item above that is one level deeper */
+            target = a.indent;
+            while ((p = PrevLineStart(p)) >= 0 && ItemAt(p, &a) && a.indent > it.indent)
+                if (a.indent < target)
+                    target = a.indent;
+        }
+        if (target > 30)
+            return;
+    }
+    delta = target - it.indent;
+
+    line = first;
+    for (;;) {
+        if (ItemAt(line, &it)) {
+            short d = delta;
+
+            if (it.indent + d < 0)
+                d = -it.indent;
+            if (d > 0) {
+                char spaces[32];
+                short k;
+
+                for (k = 0; k < d; k++)
+                    spaces[k] = ' ';
+                TESetSelect((short) line, (short) line, gHiddenTE);
+                TEInsert(spaces, d, gHiddenTE);
+                TESetSelect((short) line, (short) (line + d), gHiddenTE);
+                SetBaseStyle(gHiddenTE);
+            } else if (d < 0) {
+                TESetSelect((short) line, (short) (line - d), gHiddenTE);
+                TEDelete(gHiddenTE);
+            }
+            if (line == first) {
+                selStart += d;
+                if (selStart < line)
+                    selStart = line;
+            }
+            selEnd += d;
+            if (selEnd < line)
+                selEnd = line;
+            if (line == first && restart && it.mark == 0 && it.markLen > 2) {
+                /* the first item of a numbered list of its own */
+                long q = line + it.indent + d;
+                short digits = it.markLen - 2;
+
+                TESetSelect((short) q, (short) (q + digits), gHiddenTE);
+                TEDelete(gHiddenTE);
+                TEInsert("1", 1, gHiddenTE);
+                TESetSelect((short) q, (short) (q + 1), gHiddenTE);
+                SetBaseStyle(gHiddenTE);
+                if (selStart > q)
+                    selStart -= digits - 1;
+                selEnd -= digits - 1;
+            }
+            FixBullet(line);
+            ItemAt(line, &it);
+        }
+        if (it.end >= (**gHiddenTE).teLength || it.end + 1 >= selEnd)
+            break;
+        line = it.end + 1;
+    }
+
+    /* The items under the ones moved are a level deeper or higher too. */
+    for (guard = 0; guard < 40 && it.end < (**gHiddenTE).teLength; guard++) {
+        line = it.end + 1;
+        if (!ItemAt(line, &it) || it.indent == 0)
+            break;
+        FixBullet(line);
+        ItemAt(line, &it);
+    }
+
+    TESetSelect((short) selStart, (short) selEnd, gHiddenTE);
+    InvalidateHeightCache();
+}
+
+/*
+    Return in a row of a table that is lined up as it should be, and is
+    not its header or the line above or below it: the new empty row can be put in under it as it is,
+    made from the line above the table, which is much quicker than
+    reading the whole table in again (RealignTable does the other
+    cases). rowStart and rowEnd are the row the caret is in.
+*/
+static Boolean QuickTableRow(long rowStart, long rowEnd)
+{
+    long top = rowStart;
+    long topEnd, width, i, k;
+    long n = 0;
+    short lines = 0;
+    Handle newRuns;
+    char buf[260];
+    MdRun *r;
+    unsigned short tableAttr = MD_KIND_TABLE << MD_KIND_SHIFT;
+
+    for (;;) {
+        long prev = PrevLineStart(top);
+
+        if (prev < 0 || !IsTableLineAt(prev))
+            break;
+        top = prev;
+        lines++;
+    }
+    topEnd = top;
+    while (topEnd < (**gHiddenTE).teLength && HCH(topEnd) != '\r')
+        topEnd++;
+    width = topEnd - top;
+    if (lines < 2 || width != rowEnd - rowStart || width < 3 || width > 250 ||
+        !(TagAt(top) & MD_PAD) || IsBorderLine(rowStart))
+        return false;
+    for (i = top; i < topEnd; i++)
+        if (HCH(i) != '+' && HCH(i) != '-')
+            return false;
+
+    /* "|" for every "+" of the line above, with one space of the
+       markdown on either side of it, and padding between them */
+    newRuns = NewHandle((width + 2) * sizeof(MdRun));
+    r = (MdRun *) *newRuns;
+    buf[0] = '\r';
+    r[n].start = 0;
+    r[n].attr = tableAttr;
+    r[n++].link = 0;
+    for (i = 0; i < width; i++) {
+        Boolean bar = (HCH(top + i) == '+');
+        unsigned short attr = bar ? tableAttr : (tableAttr | MD_PAD);
+        unsigned short link = !bar ? 0 : (i == 0) ? 0x0001 : (i == width - 1) ? 0x0100 : 0x0101;
+
+        buf[1 + i] = bar ? '|' : ' ';
+        if (attr != r[n - 1].attr || link != r[n - 1].link) {
+            r[n].start = 1 + i;
+            r[n].attr = attr;
+            r[n++].link = link;
+        }
+    }
+
+    TESetSelect((short) rowEnd, (short) rowEnd, gHiddenTE);
+    TEInsert(buf, width + 1, gHiddenTE);
+    TESetSelect((short) rowEnd, (short) (rowEnd + width + 1), gHiddenTE);
+    SetBaseStyle(gHiddenTE);
+    ApplyRuns(gHiddenTE, rowEnd, newRuns, n, width + 1);
+    DisposeHandle(newRuns);
+    TESetSelect((short) (rowEnd + 3), (short) (rowEnd + 3), gHiddenTE);
+    return true;
+}
+
+/*
+    Return was typed.
+
+    A line of "```" starts a code block: the line itself goes (it is
+    kept in gFenceText and written back on saving) and what is typed
+    next is code. Return on an empty line at the end of the block, or a
+    closing "```", ends it.
+
+    In a row of a table it makes a new row under it (see TableReturn),
+    and on the line above or below a table an empty line there.
+
+    After a list item the next item's marker is typed for you, and
+    Return on an item that is still empty ends the list instead (or, if
+    the item is indented, moves it out a level).
+*/
+static void ReturnTyped(void)
+{
+    Handle textH = (**gHiddenTE).hText;
+    long caret = (**gHiddenTE).selEnd;
+    long lineEnd = caret - 1;
+    long prevStart = lineEnd;
+    long q, d;
+    short kind;
+    char buf[48];
+    short n = 0;
+    unsigned short mark = 0;
+    unsigned char id;
+    ItemInfo it;
+    Boolean isItem = false, isEmpty = false;
+    Boolean isFence;
+
+    if (caret < 1) {
+        SetTypingStyleNormal((short) caret);
+        return;
+    }
+    while (prevStart > 0 && (*textH)[prevStart - 1] != '\r')
+        prevStart--;
+    kind = LineKindAt(gHiddenTE, prevStart);
+
+    q = prevStart;
+    while (q < lineEnd && (*textH)[q] == ' ')
+        q++;
+
+    HLock(textH);
+    isFence = MdIsFenceLine(*textH + prevStart, lineEnd - prevStart);
+    HUnlock(textH);
+
+    id = CodeIdAt(prevStart);
+    if (id != 0) {
+        /* In a code block whose fences are not in the text. */
+        Boolean more = (caret < (**gHiddenTE).teLength && CodeIdAt(caret) == id);
+
+        if (!more && (isFence || prevStart == lineEnd)) {
+            TESetSelect((short) prevStart, (short) caret, gHiddenTE);
+            TEDelete(gHiddenTE);
+            SetTypingStyleNormal((short) prevStart);
+        } else
+            SetAttrStyle(caret, caret, MD_KIND_CODE << MD_KIND_SHIFT, id);
+        InvalidateHeightCache();
+        return;
+    }
+
+    if (kind == MD_KIND_CODE || isFence) {
+        Boolean wasOpen, inFence;
+
+        HLock(textH);
+        wasOpen = MdFenceOpenAt(*textH, prevStart);
+        inFence = MdFenceOpenAt(*textH, caret);
+        HUnlock(textH);
+
+        if (isFence && !wasOpen && gFenceCount < MAX_FENCES &&
+            lineEnd - prevStart <= MD_FENCE_MAX) {
+            /* A new code block: keep its fences out of the text. */
+            unsigned char *entry = gFenceText[++gFenceCount];
+            char fenceCh = (*textH)[q];
+            short k = 0;
+
+            entry[0] = (unsigned char) (lineEnd - prevStart);
+            BlockMove(*textH + prevStart, entry + 1, lineEnd - prevStart);
+            while (q + k < lineEnd && (*textH)[q + k] == fenceCh) {
+                entry[65 + k] = fenceCh;
+                k++;
+            }
+            entry[64] = (unsigned char) k;
+
+            TESetSelect((short) prevStart, (short) caret, gHiddenTE);
+            TEDelete(gHiddenTE);
+            SetAttrStyle(prevStart, prevStart, MD_KIND_CODE << MD_KIND_SHIFT,
+                         (unsigned char) gFenceCount);
+            InvalidateHeightCache();
+            return;
+        }
+
+        /* A code block shown with its fences (one that is not closed). */
+        if (kind != MD_KIND_CODE && inFence)
+            SetAttrStyle(prevStart, lineEnd, MD_KIND_CODE << MD_KIND_SHIFT, 0);
+        if (inFence)
+            SetAttrStyle(caret, caret, MD_KIND_CODE << MD_KIND_SHIFT, 0);
+        else
+            SetTypingStyleNormal((short) caret);
+        InvalidateHeightCache();
+        return;
+    }
+
+    if (kind == MD_KIND_TABLE) {
+        /* Return makes a new row: the line ending itself is not kept */
+        TESetSelect((short) lineEnd, (short) caret, gHiddenTE);
+        TEDelete(gHiddenTE);
+        if (IsBorderLine(prevStart)) {
+            /* On the line above or below the table: an empty line
+               before or after it, which is the way out of a table. */
+            long at = prevStart;
+            long prev = PrevLineStart(prevStart);
+            short n = 1;
+            short after = 0;
+
+            if (prev >= 0 && IsTableLineAt(prev)) {
+                /* Below: two line endings, since text right under a
+                   table would be read as one more row of it. The caret
+                   goes between them, or after both if the first is what
+                   ends the last row (the table was the end of the
+                   text). */
+                n = 2;
+                after = 2;
+                while (at < (**gHiddenTE).teLength && HCH(at) != '\r')
+                    at++;
+                if (at < (**gHiddenTE).teLength) {
+                    at++;
+                    after = 1;
+                }
+            }
+            TESetSelect((short) at, (short) at, gHiddenTE);
+            TEInsert("\r\r", n, gHiddenTE);
+            TESetSelect((short) at, (short) (at + n), gHiddenTE);
+            SetBaseStyle(gHiddenTE);
+            TESetSelect((short) (at + after), (short) (at + after), gHiddenTE);
+        } else if (!QuickTableRow(prevStart, lineEnd))
+            RealignTable(prevStart, true);
+
+        /* What is typed next is in the table's style if the caret is in
+           a row: the style at the caret counts for the height of its
+           line even before anything is typed. */
+        caret = (**gHiddenTE).selEnd;
+        q = caret;
+        while (q > 0 && HCH(q - 1) != '\r')
+            q--;
+        if (q < (**gHiddenTE).teLength && HCH(q) != '\r' && IsTableLineAt(q))
+            SetAttrStyle(caret, caret, MD_KIND_TABLE << MD_KIND_SHIFT, 0);
+        else
+            SetTypingStyleNormal((short) caret);
+        InvalidateHeightCache();
+        return;
+    }
+
+    if (ItemAt(prevStart, &it)) {
+        /* ItemAt saw the line as it is now, with its line ending typed */
+        isItem = true;
+        isEmpty = (q + it.markLen >= lineEnd);
+        for (d = prevStart; d < q; d++)
+            buf[n++] = ' ';
+        if (it.mark != 0) {
+            mark = it.mark;
+            buf[n++] = HCH(q);
+            buf[n++] = ' ';
+        } else {
+            Str255 numStr;
+
+            NumToString(it.num + 1, numStr);
+            BlockMove(numStr + 1, buf + n, numStr[0]);
+            n += numStr[0];
+            buf[n++] = '.';
+            buf[n++] = ' ';
+        }
+    }
+
+    if (isItem && isEmpty && q > prevStart) {
+        /* an empty item that is indented goes out one level instead */
+        TESetSelect((short) lineEnd, (short) caret, gHiddenTE);
+        TEDelete(gHiddenTE);
+        ShiftListItems(true);
+        SetTypingStyleNormal((**gHiddenTE).selEnd);
+    } else if (isItem && isEmpty) {
+        TESetSelect((short) prevStart, (short) caret, gHiddenTE);
+        TEDelete(gHiddenTE);
+        SetTypingStyleNormal((short) prevStart);
+    } else if (isItem) {
+        SetTypingStyleNormal((short) caret);
+        TEInsert(buf, n, gHiddenTE);
+        TESetSelect((short) caret, (short) (caret + n), gHiddenTE);
+        SetBaseStyle(gHiddenTE);
+        if (mark != 0)
+            SetAttrStyle(caret + n - 2, caret + n - 1, mark, 0);
+        SetTypingStyleNormal((short) (caret + n));
+    } else
+        SetTypingStyleNormal((short) caret);
+    InvalidateHeightCache();
 }
 
 /*
@@ -1037,6 +1696,10 @@ static void SetTypingStyleNormal(short pos)
     both delimiters and applies the corresponding style in place.
     Strikethrough has no native classic Mac text style, so it stays
     menu-only; everything else, including links, converts live.
+
+    A marker only counts where it would in the saved file: not after a
+    backslash, not next to a space on its inner side, and not at all
+    in a line of a code block or a table.
 */
 void DetectInlineMarkdown(char justTyped)
 {
@@ -1047,7 +1710,7 @@ void DetectInlineMarkdown(char justTyped)
     long lineEnd;
 
     if (justTyped == '\r') {
-        SetTypingStyleNormal((**gHiddenTE).selEnd);
+        ReturnTyped();
         return;
     }
 
@@ -1065,24 +1728,68 @@ void DetectInlineMarkdown(char justTyped)
     while (lineEnd < len && (*textH)[lineEnd] != '\r')
         lineEnd++;
 
+    if (justTyped == '|' && caret - 1 == lineStart &&
+        LineKindAt(gHiddenTE, lineStart) != MD_KIND_TABLE) {
+        /* A line that starts with "|" is a row of a table. */
+        HUnlock(textH);
+        SetAttrStyle(lineStart, lineEnd, MD_KIND_TABLE << MD_KIND_SHIFT, 0);
+        TESetSelect((short) caret, (short) caret, gHiddenTE);
+        InvalidateHeightCache();
+        return;
+    }
+
+    if (IsVerbatimKind(LineKindAt(gHiddenTE, lineStart)) ||
+        (justTyped != ' ' && caret >= 2 && (*textH)[caret - 2] == '\\')) {
+        HUnlock(textH);
+        /* What is typed into a table row must not take on the style of
+           the padding next to it: padding is not saved. */
+        if (LineKindAt(gHiddenTE, lineStart) == MD_KIND_TABLE && caret >= 1 &&
+            justTyped != 8 && justTyped != 0x7F) {
+            SetAttrStyle(caret - 1, caret, MD_KIND_TABLE << MD_KIND_SHIFT, 0);
+            TESetSelect((short) caret, (short) caret, gHiddenTE);
+        }
+        return;
+    }
+
     if (justTyped == ' ') {
         short level = 0;
         long p = lineStart;
 
-        while (level < 3 && p < caret - 1 && (*textH)[p] == '#') {
+        while (level < 6 && p < caret - 1 && (*textH)[p] == '#') {
             level++;
             p++;
         }
         if (level > 0 && p == caret - 1) {
-            TextStyle ts;
+            long restEnd = lineEnd - (caret - lineStart);
 
             HUnlock(textH);
             TESetSelect((short) lineStart, (short) caret, gHiddenTE);
             TEDelete(gHiddenTE);
-            TESetSelect((short) lineStart, (short) lineStart, gHiddenTE);
-            ts.tsFace = bold;
-            ts.tsSize = CurrentFontSize() + (4 - level) * 4;
-            TESetStyle(doFace + doSize, &ts, true, gHiddenTE);
+            if (restEnd > lineStart)
+                SetAttrStyle(lineStart, restEnd, (unsigned short) (level << MD_KIND_SHIFT), 0);
+            /* last, since selecting again would drop the typing style */
+            SetAttrStyle(lineStart, lineStart, (unsigned short) (level << MD_KIND_SHIFT), 0);
+            InvalidateHeightCache();
+            return;
+        }
+
+        /* "- ", "* " or "+ " at the start of a line: a list item, shown
+           with a bullet. */
+        p = lineStart;
+        while (p < caret - 2 && (*textH)[p] == ' ')
+            p++;
+        if (p == caret - 2 && p >= lineStart &&
+            ((*textH)[p] == '-' || (*textH)[p] == '*' || (*textH)[p] == '+')) {
+            short mark = ((*textH)[p] == '-') ? 1 : ((*textH)[p] == '*') ? 2 : 3;
+            char bullet = MD_BULLET;
+
+            HUnlock(textH);
+            TESetSelect((short) p, (short) (p + 1), gHiddenTE);
+            TEDelete(gHiddenTE);
+            TEInsert(&bullet, 1, gHiddenTE);
+            SetAttrStyle(p, p + 1, (unsigned short) (mark << MD_MARK_SHIFT), 0);
+            FixBullet(lineStart);
+            SetTypingStyleNormal((short) caret);
             InvalidateHeightCache();
             return;
         }
@@ -1091,7 +1798,8 @@ void DetectInlineMarkdown(char justTyped)
             long p = caret - 4;
 
             while (p >= lineStart) {
-                if ((*textH)[p] == '*' && (*textH)[p + 1] == '*' && p + 2 < caret - 2) {
+                if ((*textH)[p] == '*' && (*textH)[p + 1] == '*' && p + 2 < caret - 2 &&
+                    (*textH)[p + 2] != ' ' && (*textH)[caret - 3] != ' ') {
                     long innerStart = p + 2;
                     long innerEnd = caret - 2;
                     TextStyle ts;
@@ -1120,7 +1828,8 @@ void DetectInlineMarkdown(char justTyped)
                 long q = caret + 1;
 
                 while (q + 1 < lineEnd) {
-                    if ((*textH)[q] == '*' && (*textH)[q + 1] == '*') {
+                    if ((*textH)[q] == '*' && (*textH)[q + 1] == '*' &&
+                        (*textH)[caret] != ' ' && (*textH)[q - 1] != ' ') {
                         long innerEnd = q;
                         TextStyle ts;
 
@@ -1146,7 +1855,8 @@ void DetectInlineMarkdown(char justTyped)
             while (p >= lineStart) {
                 if ((*textH)[p] == '*' &&
                     (p == lineStart || (*textH)[p - 1] != '*') &&
-                    (*textH)[p + 1] != '*' && p + 1 < caret - 1) {
+                    (*textH)[p + 1] != '*' && p + 1 < caret - 1 &&
+                    (*textH)[p + 1] != ' ' && (*textH)[caret - 2] != ' ') {
                     long innerStart = p + 1;
                     long innerEnd = caret - 1;
                     TextStyle ts;
@@ -1177,7 +1887,8 @@ void DetectInlineMarkdown(char justTyped)
                     if ((*textH)[q] == '*' &&
                         (*textH)[q - 1] != '*' &&
                         (q + 1 == lineEnd || (*textH)[q + 1] != '*') &&
-                        q > caret) {
+                        q > caret &&
+                        (*textH)[caret] != ' ' && (*textH)[q - 1] != ' ') {
                         long innerEnd = q;
                         TextStyle ts;
 
@@ -1201,6 +1912,12 @@ void DetectInlineMarkdown(char justTyped)
     } else if (justTyped == '`') {
         long p = caret - 2;
 
+        /* Two or more in a row are a code fence being typed. */
+        if (caret >= 2 && (*textH)[caret - 2] == '`') {
+            HUnlock(textH);
+            return;
+        }
+
         while (p >= lineStart) {
             if ((*textH)[p] == '`' && p + 1 < caret - 1) {
                 long innerStart = p + 1;
@@ -1214,8 +1931,9 @@ void DetectInlineMarkdown(char justTyped)
                 TEDelete(gHiddenTE);
 
                 GetFNum("\pMonaco", &ts.tsFont);
+                ts.tsSize = CodeFontSize(CurrentFontSize());
                 TESetSelect((short) p, (short) (innerEnd - 1), gHiddenTE);
-                TESetStyle(doFont, &ts, true, gHiddenTE);
+                TESetStyle(doFont + doSize, &ts, true, gHiddenTE);
                 SetTypingStyleNormal((short) (innerEnd - 1));
                 InvalidateHeightCache();
                 return;
@@ -1241,8 +1959,9 @@ void DetectInlineMarkdown(char justTyped)
                     TEDelete(gHiddenTE);
 
                     GetFNum("\pMonaco", &ts.tsFont);
+                    ts.tsSize = CodeFontSize(CurrentFontSize());
                     TESetSelect((short) (caret - 1), (short) (innerEnd - 1), gHiddenTE);
-                    TESetStyle(doFont, &ts, true, gHiddenTE);
+                    TESetStyle(doFont + doSize, &ts, true, gHiddenTE);
                     SetTypingStyleNormal((short) (caret - 1));
                     InvalidateHeightCache();
                     return;
@@ -1321,11 +2040,10 @@ void ClearSelectionStyleHidden(void)
 }
 
 /*
-    "None" in Markdown mode: strips any matched markdown delimiter pairs
-    that fall entirely within the selection. Delimiters that extend
-    outside the selection are left alone -- to clear those,
-    extend the selection to include them, or toggle the specific Style
-    menu item that applied them.
+    "None" in Markdown mode: takes the markdown markers out of the
+    selection -- whatever MdParse would take out of that text on its
+    own, so a marker whose other half is outside the selection stays.
+    Lines of a code block or a table are left alone.
 */
 void ClearMarkdownInSelection(void)
 {
@@ -1333,7 +2051,9 @@ void ClearMarkdownInSelection(void)
     short selStart, selEnd;
     Handle outH;
     long outLen;
-    long i;
+    long nRuns;
+    MdRun runs[4];
+    short options = MD_OPT_PLAIN;
 
     selStart = (**gTE).selStart;
     selEnd = (**gTE).selEnd;
@@ -1342,96 +2062,14 @@ void ClearMarkdownInSelection(void)
 
     textH = (**gTE).hText;
     outH = NewHandle(selEnd - selStart + 1);
-    outLen = 0;
+    if (selStart == 0 || (*textH)[selStart - 1] == '\r')
+        options |= MD_OPT_LINE_START;
 
     HLock(textH);
     HLock(outH);
-
-    i = selStart;
-    while (i < selEnd) {
-        if (i == 0 || (*textH)[i - 1] == '\r') {
-            short level = 0;
-            long p = i;
-
-            while (level < 3 && p < selEnd && (*textH)[p] == '#') {
-                level++;
-                p++;
-            }
-            if (level > 0 && p < selEnd && (*textH)[p] == ' ') {
-                i = p + 1;
-                continue;
-            }
-        }
-
-        if (i + 1 < selEnd && (*textH)[i] == '*' && (*textH)[i + 1] == '*') {
-            long j = i + 2;
-
-            while (j + 1 < selEnd && !((*textH)[j] == '*' && (*textH)[j + 1] == '*'))
-                j++;
-            if (j + 1 < selEnd) {
-                long k;
-
-                for (k = i + 2; k < j; k++)
-                    (*outH)[outLen++] = (*textH)[k];
-                i = j + 2;
-                continue;
-            }
-        }
-        if ((*textH)[i] == '*') {
-            long j = i + 1;
-
-            while (j < selEnd && (*textH)[j] != '*')
-                j++;
-            if (j < selEnd) {
-                long k;
-
-                for (k = i + 1; k < j; k++)
-                    (*outH)[outLen++] = (*textH)[k];
-                i = j + 1;
-                continue;
-            }
-        }
-        if ((*textH)[i] == '`') {
-            long j = i + 1;
-
-            while (j < selEnd && (*textH)[j] != '`')
-                j++;
-            if (j < selEnd) {
-                long k;
-
-                for (k = i + 1; k < j; k++)
-                    (*outH)[outLen++] = (*textH)[k];
-                i = j + 1;
-                continue;
-            }
-        }
-        if ((*textH)[i] == '[') {
-            long closeBracket = i + 1;
-
-            while (closeBracket < selEnd && (*textH)[closeBracket] != ']')
-                closeBracket++;
-            if (closeBracket < selEnd && closeBracket + 1 < selEnd && (*textH)[closeBracket + 1] == '(') {
-                long closeParen = closeBracket + 2;
-
-                while (closeParen < selEnd && (*textH)[closeParen] != ')')
-                    closeParen++;
-                if (closeParen < selEnd) {
-                    long k;
-
-                    for (k = i + 1; k < closeBracket; k++)
-                        (*outH)[outLen++] = (*textH)[k];
-                    i = closeParen + 1;
-                    continue;
-                }
-            }
-        }
-
-        (*outH)[outLen++] = (*textH)[i];
-        i++;
-    }
-
+    outLen = MdParse(*textH + selStart, selEnd - selStart, options, *outH,
+                     selEnd - selStart + 1, runs, 4, &nRuns, NULL);
     HUnlock(textH);
-    HUnlock(outH);
 
     TESetSelect(selStart, selEnd, gTE);
     TEDelete(gTE);
@@ -1439,4 +2077,310 @@ void ClearMarkdownInSelection(void)
     DisposeHandle(outH);
 
     TESetSelect(selStart, (short) (selStart + outLen), gTE);
+}
+
+/* ---- List and Table in the Style menu ---- */
+
+/*
+    "List" and "Numbered" in Writer mode, for every line the selection
+    touches: makes it an item of that kind, or, if the first of them
+    already is one, makes them ordinary lines again.
+*/
+void ToggleListHidden(Boolean numbered)
+{
+    long selStart = (**gHiddenTE).selStart;
+    long selEnd = (**gHiddenTE).selEnd;
+    long first = selStart;
+    long line;
+    ItemInfo it;
+    Boolean remove;
+    long num = 1;
+
+    while (first > 0 && HCH(first - 1) != '\r')
+        first--;
+    remove = ItemAt(first, &it) && ((it.mark == 0) == numbered);
+    if (numbered && !remove) {
+        /* carries on from a numbered item right above */
+        long p = PrevLineStart(first);
+        ItemInfo a;
+        short indent = it.indent;
+
+        if (p >= 0 && ItemAt(p, &a) && a.mark == 0 && a.indent == indent)
+            num = a.num + 1;
+    }
+
+    line = first;
+    for (;;) {
+        Boolean isItem = ItemAt(line, &it);
+        short kind = LineKindAt(gHiddenTE, line);
+        long q = line + it.indent;
+        long d = 0;
+
+        if (kind == 0 && (it.end > line || line == first)) {
+            if (isItem) {
+                TESetSelect((short) q, (short) (q + it.markLen), gHiddenTE);
+                TEDelete(gHiddenTE);
+                d -= it.markLen;
+            }
+            if (!remove) {
+                char buf[16];
+                short n = 0;
+
+                if (numbered) {
+                    Str255 numStr;
+
+                    NumToString(num++, numStr);
+                    BlockMove(numStr + 1, buf, numStr[0]);
+                    n = numStr[0];
+                    buf[n++] = '.';
+                } else
+                    buf[n++] = MD_BULLET;
+                buf[n++] = ' ';
+                TESetSelect((short) q, (short) q, gHiddenTE);
+                TEInsert(buf, n, gHiddenTE);
+                TESetSelect((short) q, (short) (q + n), gHiddenTE);
+                SetBaseStyle(gHiddenTE);
+                if (!numbered) {
+                    SetAttrStyle(q, q + 1, 1 << MD_MARK_SHIFT, 0);
+                    FixBullet(line);
+                }
+                d += n;
+            }
+            if (line == first && selStart >= q)
+                selStart = (selStart + d < q) ? q : selStart + d;
+            selEnd = (selEnd + d < q) ? q : selEnd + d;
+            ItemAt(line, &it);
+        }
+        if (it.end >= (**gHiddenTE).teLength || it.end + 1 >= selEnd)
+            break;
+        line = it.end + 1;
+    }
+    if (selStart > selEnd)
+        selStart = selEnd;
+    TESetSelect((short) selStart, (short) selEnd, gHiddenTE);
+    InvalidateHeightCache();
+}
+
+/* The same in Markdown mode, where the marker is "- " or "1. ". */
+void ToggleListMarkdown(Boolean numbered)
+{
+    long selStart = (**gTE).selStart;
+    long selEnd = (**gTE).selEnd;
+    long first = selStart;
+    long line;
+    long num = 1;
+    Boolean remove = false;
+    Boolean firstLine = true;
+
+#define GCH(i) ((*(**gTE).hText)[i])
+    while (first > 0 && GCH(first - 1) != '\r')
+        first--;
+
+    line = first;
+    for (;;) {
+        long len = (**gTE).teLength;
+        long end = line, q = line, x;
+        short markLen = 0;
+        Boolean isNum = false;
+        long d = 0;
+
+        while (end < len && GCH(end) != '\r')
+            end++;
+        while (q < end && GCH(q) == ' ')
+            q++;
+        if (q + 1 < end && (GCH(q) == '-' || GCH(q) == '*' || GCH(q) == '+') && GCH(q + 1) == ' ')
+            markLen = 2;
+        else {
+            x = q;
+            while (x < end && x - q < 4 && GCH(x) >= '0' && GCH(x) <= '9')
+                x++;
+            if (x > q && x + 1 < end && GCH(x) == '.' && GCH(x + 1) == ' ') {
+                markLen = (short) (x - q + 2);
+                isNum = true;
+            }
+        }
+        if (firstLine)
+            remove = (markLen > 0 && isNum == numbered);
+
+        if (end > line || firstLine) {
+            if (markLen > 0) {
+                TESetSelect((short) q, (short) (q + markLen), gTE);
+                TEDelete(gTE);
+                d -= markLen;
+            }
+            if (!remove) {
+                char buf[16];
+                short n = 0;
+
+                if (numbered) {
+                    Str255 numStr;
+
+                    NumToString(num++, numStr);
+                    BlockMove(numStr + 1, buf, numStr[0]);
+                    n = numStr[0];
+                    buf[n++] = '.';
+                } else
+                    buf[n++] = '-';
+                buf[n++] = ' ';
+                TESetSelect((short) q, (short) q, gTE);
+                TEInsert(buf, n, gTE);
+                d += n;
+            }
+            if (firstLine && selStart >= q)
+                selStart = (selStart + d < q) ? q : selStart + d;
+            selEnd = (selEnd + d < q) ? q : selEnd + d;
+            end += d;
+        }
+        firstLine = false;
+        if (end >= (**gTE).teLength || end + 1 >= selEnd)
+            break;
+        line = end + 1;
+    }
+#undef GCH
+    if (selStart > selEnd)
+        selStart = selEnd;
+    TESetSelect((short) selStart, (short) selEnd, gTE);
+}
+
+/*
+    "Table" in either mode: puts a small table in after the line the
+    caret is on (on it, if it is empty), with the first heading selected
+    so that it can be typed over.
+*/
+void InsertTableTemplate(void)
+{
+    static char kTable[] = "\r\r| Column 1 | Column 2 | Column 3 |\r|:--|:-:|--:|\r"
+                           "| Item 1 | Foo | Bar |\r| Item 2 | Fiz | Fuz |";
+    TEHandle te = gHideMarkdown ? gHiddenTE : gTE;
+    long len = (**te).teLength;
+    long pos = (**te).selEnd;
+    long lineStart = pos;
+    long skip, start, i;
+    Handle h;
+
+    while (lineStart > 0 && (*(**te).hText)[lineStart - 1] != '\r')
+        lineStart--;
+    while (pos < len && (*(**te).hText)[pos] != '\r')
+        pos++;
+    if (gHideMarkdown && LineKindAt(te, lineStart) != 0)
+        return;     /* not inside a code block, a table or a heading */
+    skip = (pos == lineStart) ? 2 : 0;
+    if (len + sizeof(kTable) > kTextMax - 200)
+        return;
+
+    TESetSelect((short) pos, (short) pos, te);
+    if (gHideMarkdown) {
+        PtrToHand(kTable + skip, &h, sizeof(kTable) - 1 - skip);
+        InsertMarkdownAsStyled(h, sizeof(kTable) - 1 - skip, te);
+        DisposeHandle(h);
+        InvalidateHeightCache();
+    } else
+        TEInsert(kTable + skip, sizeof(kTable) - 1 - skip, te);
+
+    start = pos;
+    len = (**te).teLength;
+    for (i = pos; i + 8 <= len; i++)
+        if ((*(**te).hText)[i] == 'C') {
+            start = i;
+            break;
+        }
+    TESetSelect((short) start, (short) ((start > pos) ? start + 8 : start), te);
+}
+
+/* ---- Following a link ---- */
+
+/*
+    Puts the caret on the heading a "#..." link names and scrolls it to
+    the top of the window. The name is the heading's text as MdSlug
+    makes it; of several headings with the same text, the second is
+    "name-1", the third "name-2" and so on.
+*/
+static Boolean JumpToAnchor(const char *anchor, short anchorLen)
+{
+    long len = (**gHiddenTE).teLength;
+    short pass;
+
+    for (pass = 0; pass < 2; pass++) {
+        short want = anchorLen;
+        long skip = 0;
+        long line = 0;
+
+        if (pass == 1) {
+            /* "name-2": the third heading that is "name" */
+            short d = anchorLen;
+            long mul = 1;
+
+            while (d > 0 && anchor[d - 1] >= '0' && anchor[d - 1] <= '9') {
+                skip += (anchor[d - 1] - '0') * mul;
+                mul *= 10;
+                d--;
+            }
+            if (d == anchorLen || d < 2 || anchor[d - 1] != '-' || skip == 0)
+                return false;
+            want = d - 1;
+        }
+
+        while (line < len) {
+            long end = line;
+            short kind;
+
+            while (end < len && HCH(end) != '\r')
+                end++;
+            kind = LineKindAt(gHiddenTE, line);
+            if (kind >= 1 && kind <= 6) {
+                char slug[256];
+                short n;
+
+                HLock((**gHiddenTE).hText);
+                n = MdSlug(*(**gHiddenTE).hText + line, end - line, slug, 255);
+                HUnlock((**gHiddenTE).hText);
+                if (n == want && memcmp(slug, anchor, n) == 0 && skip-- == 0) {
+                    TESetSelect((short) line, (short) line, gHiddenTE);
+                    ScrollCaretToTop();
+                    return true;
+                }
+            }
+            line = end + 1;
+        }
+    }
+    return false;
+}
+
+/*
+    Command-click in Writer mode, at where in the window: if that is on
+    a link, goes where it points. "#name" is a heading of this document;
+    a path is another document, which is opened in its place. Returns
+    false if there is no link there, so that the click can be an
+    ordinary one.
+*/
+Boolean FollowLinkAt(Point where)
+{
+    short offset = TEGetOffset(where, gHiddenTE);
+    short tries;
+    short id = 0;
+    unsigned char *url;
+    Str255 path;
+
+    for (tries = 0; tries < 2 && id == 0; tries++) {
+        short pos = offset - tries;
+        TextStyle st;
+        short lh, fa;
+
+        if (pos < 0 || pos >= (**gHiddenTE).teLength)
+            continue;
+        TEGetStyle(pos, &st, &lh, &fa, gHiddenTE);
+        if ((st.tsFace & underline) && StyleLineKind(&st) != MD_KIND_TABLE &&
+            st.tsColor.red >= 1 && st.tsColor.red <= gLinkCount)
+            id = st.tsColor.red;
+    }
+    if (id == 0)
+        return false;
+
+    url = gLinkURLs[id];
+    if (url[0] >= 2 && url[1] == '#') {
+        if (!JumpToAnchor((char *) url + 2, url[0] - 1))
+            SysBeep(1);
+    } else if (!MdLinkToMacPath((char *) url + 1, url[0], path) || !OpenLinkedFile(path))
+        SysBeep(1);
+    return true;
 }
