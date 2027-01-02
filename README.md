@@ -35,6 +35,12 @@ For trying ArtfulType without real hardware, use [Mini vMac](https://www.gryphel
 - `ArtfulType-20MB.dsk` — the full HD setup (System 7.1, stripped down, with the app, Disk Copy, and the embedded floppy image)
 - `ArtfulType-800K.dsk` — a bootable 800K floppy (System 6.0.8) with just the app
 
+### On a Mac or emulator that is already set up
+
+If you already have a working system (real hardware, Basilisk II, SheepShaver, Mini vMac) and just want the application, no disk image is needed:
+- `ArtfulType.sit` — a StuffIt archive with the application and the getting-started guide; expand it with StuffIt Expander
+- `ArtfulType.bin` — the application alone in MacBinary format, for any tool that decodes MacBinary
+
 ## Usage
 
 ArtfulType has two views, toggled from the View menu:
@@ -60,6 +66,12 @@ Saved files are plain `.md` text, editable in any text editor.
 ## Building
 
 Built with [Retro68](https://github.com/autc04/Retro68), a GCC-based cross-compiler for classic Mac OS. See `app/CMakeLists.txt` for the build configuration, and `deploy.sh` / `build-bluescsi-image.sh` / `package-release.sh` for the build-to-disk-image pipeline.
+
+### Releases
+
+Publishing a release on GitHub runs `.github/workflows/release.yml`, which builds the application and attaches `ArtfulType.sit`, `ArtfulType.bin`, `ArtfulType-800K.dsk`, `ArtfulType-20MB.dsk`, and `HD1_ArtfulType.hda` to it. The release's tag has to match the version in `app/splash.c` (for example `v0.1.2-alpha`).
+
+The disk images are bootable, so they contain Apple's system software, which is not in this repository. The workflow starts from the images of an earlier release and replaces the application and guide on them; `build-release-artifacts.sh` does that step and can also be run by hand. To try a change to the release process without publishing anything, run the workflow from the Actions tab: the files are then kept with the run instead.
 
 ## License
 

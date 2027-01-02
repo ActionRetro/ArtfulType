@@ -1,0 +1,146 @@
+name: Publish Release Assets
+
+# When a release is published: builds the application, makes the disk
+# images, and adds them all to the release. Run by hand (Actions tab,
+# "Run workflow") it does the same but leaves the files with the run
+# instead, which is the way to try a change to any of this.
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # The disk images start up a Macintosh, so they carry Apple's system
+  # software, which is not in this repository. They are made from the
+  # images of an earlier release: see build-release-artifacts.sh. A
+  # repository variable of the same name overrides either of these.
+  BASE_IMAGE_REPO: ${{ vars.BASE_IMAGE_REPO || 'ActionRetro/ArtfulType' }}
+  BASE_IMAGE_TAG: ${{ vars.BASE_IMAGE_TAG || 'v0.1.2-alpha' }}
+  # https://github.com/thecloudexpanse/sit, which makes the StuffIt archive
+  SIT_COMMIT: 821ae5ea6d0c76ab83ac0942e12f398aa5944250
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+
+    steps:
+      # A release event checks out the release's tag
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      # The splash screen and the About box show the version, so it has
+      # to be the tag
+      - name: Check the version
+        if: github.event_name == 'release'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(sed -n 's/.*kVersionString\[\] = "\\p\(.*\)";.*/\1/p' app/splash.c)
+          if [ -z "$version" ]; then
+            echo "::error::No version found in app/splash.c"
+            exit 1
+          fi
+          if [ "${version,,}" != "${RELEASE_TAG,,}" ]; then
+            echo "::error::The application says $version, but the tag is $RELEASE_TAG"
+            exit 1
+          fi
+
+      # The part of the application that runs on any machine
+      - name: Run the tests
+        run: |
+          if [ -f test/mdtest.c ]; then
+            cc -Wall -o mdtest test/mdtest.c app/mdparse.c
+            ./mdtest | grep -v -e '^    ' -e 'FELL BACK'
+          else
+            echo "No tests in this version."
+          fi
+
+  build:
+    needs: check
+    runs-on: ubuntu-latest
+    # Retro68's own image, with the 68K toolchain in
+    # /Retro68-build/toolchain. Building Retro68 here would take an hour.
+    container: ghcr.io/autc04/retro68
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      # -O2, not the -O3 of a plain Release build: at -O3 the
+      # application is too large for what is free on the 800K floppy.
+      - name: Build the application
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S app -B build \
+            -DCMAKE_TOOLCHAIN_FILE=/Retro68-build/toolchain/m68k-apple-macos/cmake/retro68.toolchain.cmake \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS_RELEASE=-O2
+          cmake --build build
+          test -s build/ArtfulType.bin
+
+      - name: Keep the application for the next job
+        uses: actions/upload-artifact@v4
+        with:
+          name: application
+          path: build/ArtfulType.bin
+          if-no-files-found: error
+
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Install the HFS tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y hfsutils
+
+      - name: Get the application
+        uses: actions/download-artifact@v4
+        with:
+          name: application
+          path: build
+
+      - name: Get the disk images to start from
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$BASE_IMAGE_TAG" --repo "$BASE_IMAGE_REPO" --dir base \
+            --pattern ArtfulType-800K.dsk --pattern ArtfulType-20MB.dsk \
+            --pattern HD1_ArtfulType.hda
+
+      # The program that makes StuffIt archives, at the commit that was
+      # tried, not whatever is newest
+      - name: Build sit
+        run: |
+          git clone https://github.com/thecloudexpanse/sit sit-tool
+          git -C sit-tool checkout --quiet "$SIT_COMMIT"
+          make -C sit-tool sit
+
+      - name: Make the release files
+        env:
+          SIT: ${{ github.workspace }}/sit-tool/sit
+        run: ./build-release-artifacts.sh build/ArtfulType.bin base dist
+
+      - name: Upload release assets
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v3
+        with:
+          fail_on_unmatched_files: true
+          files: dist/*
+
+      - name: Keep the files with the run
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/*
+          if-no-files-found: error
